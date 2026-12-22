@@ -146,6 +146,23 @@ export async function addChatMessageRecord(params: {
   }
 }
 
+export async function renameChatSessionRecord(params: {
+  sessionId: string;
+  title: string;
+  practiceArea: string;
+}): Promise<void> {
+  const path = `chatSessions/${params.sessionId}`;
+  try {
+    await updateDoc(doc(db, path), {
+      title: truncate(params.title, 160) || 'Legal Consultation',
+      practiceArea: truncate(params.practiceArea, 80) || 'General Indian Law',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
 export async function deleteChatSessionRecord(sessionId: string): Promise<void> {
   const path = `chatSessions/${sessionId}`;
   try {

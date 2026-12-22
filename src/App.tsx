@@ -357,6 +357,7 @@ function WorkspaceApp() {
                 uid={uid}
                 emailVerified={emailVerified}
                 sessions={chatSessions}
+                documents={documents}
                 initialSessionId={targetItemId}
               />
             )}

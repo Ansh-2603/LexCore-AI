@@ -3,17 +3,23 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
   AlertCircle,
+  ArrowLeftRight,
   Bookmark,
   BookOpen,
+  ExternalLink,
+  Globe,
   Loader2,
+  Scale,
   Search,
   Send,
 } from 'lucide-react';
 import {
-  INDIAN_STATUTES,
-  IndianStatuteEntry,
-  STATUTE_CATEGORIES,
-} from '../data/indianStatutes';
+  CONSTITUTION_ARTICLES,
+  CONSTITUTION_PARTS,
+  ConstitutionArticle,
+  LAW_CROSS_REFERENCE,
+  LawCrossReference,
+} from '../data/indianLegalReference';
 import { toggleBookmarkRecord } from '../lib/workspaceData';
 import { StatuteBookmark } from '../types/legal';
 
@@ -23,19 +29,60 @@ interface StatuteExplorerModuleProps {
   bookmarks: StatuteBookmark[];
 }
 
+type ExplorerTab = 'constitution' | 'crossref' | 'caselaw';
+
+interface GroundedSource {
+  url: string;
+  title: string;
+}
+
+interface GroundedResult {
+  query: string;
+  courtFilter: string;
+  summaryMarkdown: string;
+  sources: GroundedSource[];
+  fetchedAt: string;
+}
+
+const CASE_LAW_SUGGESTIONS = [
+  'Article 21 Right to Privacy and digital surveillance',
+  'Section 103 & 318 BNS implementation and bail rulings',
+  'Unilateral appointment of arbitrators Section 12(5)',
+  'Section 63 BSA electronic evidence certificate requirements',
+  'Section 138 NI Act limitation and interim compensation',
+];
+
 export function StatuteExplorerModule({
   uid,
   emailVerified,
   bookmarks,
 }: StatuteExplorerModuleProps) {
-  const [category, setCategory] = useState<string>('All');
-  const [showSavedOnly, setShowSavedOnly] = useState(false);
-  const [searchQuery, setSearchQuery] = useState('');
-  const [selectedId, setSelectedId] = useState<string>(INDIAN_STATUTES[0].id);
-  const [customQuestion, setCustomQuestion] = useState('');
-  const [aiExplanation, setAiExplanation] = useState<Record<string, string>>({});
-  const [explaining, setExplaining] = useState(false);
+  const [activeTab, setActiveTab] = useState<ExplorerTab>('constitution');
   const [error, setError] = useState('');
+
+  // Live Google Search Grounding toggle & state
+  const [liveGroundingEnabled, setLiveGroundingEnabled] = useState(false);
+  const [caseQuery, setCaseQuery] = useState('');
+  const [courtFilter, setCourtFilter] = useState<
+    'All Courts' | 'Supreme Court of India' | 'High Courts'
+  >('All Courts');
+  const [fetchingJudgments, setFetchingJudgments] = useState(false);
+  const [groundedResult, setGroundedResult] = useState<GroundedResult | null>(null);
+
+  // Tab 1: Constitution Analyzer state
+  const [constSearch, setConstSearch] = useState('');
+  const [constPart, setConstPart] = useState<string>('All Parts');
+  const [showSavedOnly, setShowSavedOnly] = useState(false);
+  const [selectedArticleId, setSelectedArticleId] = useState<string>(CONSTITUTION_ARTICLES[6].id); // Article 21 default
+  const [articleQuestion, setArticleQuestion] = useState('');
+  const [articleExplanations, setArticleExplanations] = useState<Record<string, string>>({});
+  const [explainingArticle, setExplainingArticle] = useState(false);
+
+  // Tab 2: Old Law <-> New Law Cross-Reference state
+  const [xrefSearch, setXrefSearch] = useState('');
+  const [xrefPair, setXrefPair] = useState<'All' | 'IPC ↔ BNS' | 'CrPC ↔ BNSS' | 'IEA ↔ BSA'>('All');
+  const [customXrefRows, setCustomXrefRows] = useState<LawCrossReference[]>([]);
+  const [lookingUpXref, setLookingUpXref] = useState(false);
 
   const bookmarkMap = useMemo(() => {
     const map = new Map<string, StatuteBookmark>();
@@ -43,136 +90,285 @@ export function StatuteExplorerModule({
     return map;
   }, [bookmarks]);
 
-  const filteredStatutes = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return INDIAN_STATUTES.filter((s) => {
-      if (showSavedOnly && !bookmarkMap.has(s.id)) return false;
-      if (category !== 'All' && s.category !== category) return false;
+  const filteredArticles = useMemo(() => {
+    const q = constSearch.trim().toLowerCase();
+    return CONSTITUTION_ARTICLES.filter((a) => {
+      if (showSavedOnly && !bookmarkMap.has(a.id)) return false;
+      if (constPart !== 'All Parts' && a.part !== constPart) return false;
       if (!q) return true;
       return (
-        s.citation.toLowerCase().includes(q) ||
-        (s.formerRef && s.formerRef.toLowerCase().includes(q)) ||
-        s.title.toLowerCase().includes(q) ||
-        s.actName.toLowerCase().includes(q) ||
-        s.summary.toLowerCase().includes(q)
+        a.articleNumber.toLowerCase().includes(q) ||
+        a.title.toLowerCase().includes(q) ||
+        a.part.toLowerCase().includes(q) ||
+        a.plainEnglish.toLowerCase().includes(q) ||
+        a.keywords.some((k) => k.toLowerCase().includes(q)) ||
+        a.landmarkCases.some((c) => c.caseName.toLowerCase().includes(q))
       );
     });
-  }, [category, showSavedOnly, searchQuery, bookmarkMap]);
+  }, [constSearch, constPart, showSavedOnly, bookmarkMap]);
 
-  const activeStatute: IndianStatuteEntry | undefined =
-    filteredStatutes.find((s) => s.id === selectedId) ||
-    INDIAN_STATUTES.find((s) => s.id === selectedId) ||
-    filteredStatutes[0];
+  const activeArticle: ConstitutionArticle | undefined =
+    filteredArticles.find((a) => a.id === selectedArticleId) ||
+    CONSTITUTION_ARTICLES.find((a) => a.id === selectedArticleId) ||
+    filteredArticles[0];
 
-  const handleToggleBookmark = async (entry: IndianStatuteEntry) => {
+  const allXrefRows = useMemo(
+    () => [...customXrefRows, ...LAW_CROSS_REFERENCE],
+    [customXrefRows]
+  );
+
+  const filteredXrefRows = useMemo(() => {
+    const q = xrefSearch.trim().toLowerCase();
+    return allXrefRows.filter((row) => {
+      if (xrefPair !== 'All' && row.pair !== xrefPair) return false;
+      if (!q) return true;
+      return (
+        row.offenceOrTopic.toLowerCase().includes(q) ||
+        row.oldSection.toLowerCase().includes(q) ||
+        row.newSection.toLowerCase().includes(q) ||
+        row.keyChanges.toLowerCase().includes(q) ||
+        row.keywords.some((k) => k.toLowerCase().includes(q))
+      );
+    });
+  }, [allXrefRows, xrefPair, xrefSearch]);
+
+  const fetchRecentJudgments = async (queryOverride?: string) => {
+    const targetQuery = (queryOverride ?? caseQuery).trim();
+    if (targetQuery.length < 2) {
+      setError('Enter an Article, statute section, or legal topic to fetch recent judgments.');
+      return;
+    }
+
+    setError('');
+    setLiveGroundingEnabled(true);
+    setCaseQuery(targetQuery);
+    setActiveTab('caselaw');
+    setFetchingJudgments(true);
+
+    try {
+      const res = await fetch('/api/legal/recent-judgments', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: targetQuery, courtFilter }),
+      });
+      const data = (await res.json()) as {
+        summaryMarkdown?: string;
+        sources?: GroundedSource[];
+        fetchedAt?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || 'Unable to fetch recent judgments.');
+      }
+      setGroundedResult({
+        query: targetQuery,
+        courtFilter,
+        summaryMarkdown: data.summaryMarkdown || '',
+        sources: Array.isArray(data.sources) ? data.sources : [],
+        fetchedAt: data.fetchedAt || new Date().toISOString(),
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to reach live case law search.');
+    } finally {
+      setFetchingJudgments(false);
+    }
+  };
+
+  const handleToggleGrounding = () => {
+    if (!liveGroundingEnabled) {
+      setLiveGroundingEnabled(true);
+      const suggestedTopic =
+        activeTab === 'constitution' && activeArticle
+          ? `${activeArticle.articleNumber} Constitution of India ${activeArticle.title}`
+          : activeTab === 'crossref' && xrefSearch.trim()
+            ? xrefSearch.trim()
+            : caseQuery.trim() || 'Article 21 Constitution of India Supreme Court';
+      setCaseQuery(suggestedTopic);
+      setActiveTab('caselaw');
+      void fetchRecentJudgments(suggestedTopic);
+    } else {
+      setLiveGroundingEnabled(false);
+    }
+  };
+
+  const handleBookmarkArticle = async (article: ConstitutionArticle) => {
     setError('');
     if (!emailVerified) {
-      setError('Please verify your email address to bookmark statutes.');
+      setError('Please verify your email address before bookmarking Articles.');
       return;
     }
     try {
       await toggleBookmarkRecord({
         ownerId: uid,
-        existingBookmarkId: bookmarkMap.get(entry.id)?.id,
-        codeId: entry.id,
-        citation: entry.citation,
-        title: entry.title,
-        actName: entry.actName,
-        category: entry.category,
-        summary: entry.summary,
+        existingBookmarkId: bookmarkMap.get(article.id)?.id,
+        codeId: article.id,
+        citation: article.articleNumber,
+        title: article.title,
+        actName: 'Constitution of India',
+        category: article.part,
+        summary: article.plainEnglish,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to update bookmark.');
     }
   };
 
-  const handleExplain = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    if (!activeStatute || explaining) return;
+  const handleExplainArticle = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeArticle || explainingArticle) return;
     setError('');
-    setExplaining(true);
+    setExplainingArticle(true);
     try {
       const res = await fetch('/api/legal/statute-explain', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          citation: activeStatute.citation,
-          actName: activeStatute.actName,
-          title: activeStatute.title,
-          question: customQuestion,
+          citation: activeArticle.articleNumber,
+          actName: 'Constitution of India',
+          title: activeArticle.title,
+          question: articleQuestion,
         }),
       });
       const data = (await res.json()) as { explanation?: string; error?: string };
-      if (!res.ok) throw new Error(data.error || 'Could not generate explanation.');
-      setAiExplanation((prev) => ({
+      if (!res.ok) throw new Error(data.error || 'Could not generate commentary.');
+      setArticleExplanations((prev) => ({
         ...prev,
-        [activeStatute.id]: data.explanation || '',
+        [activeArticle.id]: data.explanation || '',
       }));
-      setCustomQuestion('');
+      setArticleQuestion('');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to explain statute.');
+      setError(err instanceof Error ? err.message : 'Unable to explain Article.');
     } finally {
-      setExplaining(false);
+      setExplainingArticle(false);
+    }
+  };
+
+  const handleDynamicCrossRefLookup = async () => {
+    const q = xrefSearch.trim();
+    if (!q || lookingUpXref) return;
+    setError('');
+    setLookingUpXref(true);
+    try {
+      const res = await fetch('/api/legal/cross-reference-lookup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          query: q,
+          pair: xrefPair === 'All' ? undefined : xrefPair,
+        }),
+      });
+      const data = (await res.json()) as { rows?: LawCrossReference[]; error?: string };
+      if (!res.ok) throw new Error(data.error || 'Unable to convert section.');
+      if (!data.rows || data.rows.length === 0) {
+        setError(`No direct mapping found for "${q}". Try specifying IPC, CrPC, IEA, BNS, BNSS, or BSA.`);
+        return;
+      }
+      setCustomXrefRows((prev) => [...data.rows!, ...prev]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to look up section mapping.');
+    } finally {
+      setLookingUpXref(false);
     }
   };
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-zinc-200">
+      {/* Header with Live Case Law Grounding Toggle */}
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-zinc-200">
         <div>
           <h1 className="font-display text-2xl font-semibold text-slate-900">
             Statute & Constitution Explorer
           </h1>
           <p className="text-xs text-zinc-500 mt-0.5">
-            Search Constitutional Articles, BNS/BNSS/BSA 2023 (with IPC/CrPC/IEA equivalents), and
-            core commercial statutes.
+            Constitution of India analysis, IPC/CrPC/IEA ↔ BNS/BNSS/BSA cross-reference, and live
+            grounded judgments.
           </p>
         </div>
 
         <button
           type="button"
-          onClick={() => setShowSavedOnly((prev) => !prev)}
-          className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-            showSavedOnly
-              ? 'bg-amber-50 border-amber-300 text-amber-900'
+          onClick={handleToggleGrounding}
+          aria-pressed={liveGroundingEnabled}
+          className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+            liveGroundingEnabled
+              ? 'bg-slate-900 border-slate-900 text-amber-300'
               : 'bg-white border-zinc-300 text-slate-800 hover:bg-zinc-50'
           }`}
         >
-          <Bookmark className={`w-3.5 h-3.5 ${showSavedOnly ? 'fill-amber-600 text-amber-600' : ''}`} />
-          <span>Saved ({bookmarks.length})</span>
+          <Globe className={`w-3.5 h-3.5 ${liveGroundingEnabled ? 'text-amber-400' : 'text-zinc-500'}`} />
+          <span>Fetch Recent Judgments: {liveGroundingEnabled ? 'On' : 'Off'}</span>
         </button>
       </div>
 
-      {/* Search & Category Tabs */}
-      <div className="space-y-3">
-        <div className="relative max-w-md">
-          <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search Article 21, IPC 420, Section 138, DPDP, non-compete…"
-            aria-label="Search statutes and constitutional articles"
-            className="w-full pl-9 pr-4 py-2 text-sm rounded-lg border border-zinc-300 bg-white text-slate-900 placeholder:text-zinc-400 focus:border-slate-900"
-          />
+      {/* Three-Tab Segmented Navigation */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div
+          role="tablist"
+          aria-label="Explorer sections"
+          className="flex flex-wrap items-center gap-1 p-1 bg-zinc-100 rounded-lg"
+        >
+          <button
+            role="tab"
+            type="button"
+            aria-selected={activeTab === 'constitution'}
+            onClick={() => setActiveTab('constitution')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+              activeTab === 'constitution'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-zinc-600 hover:text-slate-900'
+            }`}
+          >
+            <BookOpen className="w-3.5 h-3.5" />
+            <span>Constitution of India</span>
+          </button>
+
+          <button
+            role="tab"
+            type="button"
+            aria-selected={activeTab === 'crossref'}
+            onClick={() => setActiveTab('crossref')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+              activeTab === 'crossref'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-zinc-600 hover:text-slate-900'
+            }`}
+          >
+            <ArrowLeftRight className="w-3.5 h-3.5" />
+            <span>Old ↔ New Law</span>
+          </button>
+
+          <button
+            role="tab"
+            type="button"
+            aria-selected={activeTab === 'caselaw'}
+            onClick={() => setActiveTab('caselaw')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+              activeTab === 'caselaw'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-zinc-600 hover:text-slate-900'
+            }`}
+          >
+            <Scale className="w-3.5 h-3.5" />
+            <span>Live Case Law</span>
+          </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          {STATUTE_CATEGORIES.map((cat) => (
-            <button
-              key={cat}
-              type="button"
-              onClick={() => setCategory(cat)}
-              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                category === cat
-                  ? 'bg-slate-900 text-white'
-                  : 'bg-white border border-zinc-200 text-zinc-600 hover:text-slate-900 hover:bg-zinc-50'
-              }`}
-            >
-              {cat}
-            </button>
-          ))}
-        </div>
+        {activeTab === 'constitution' && (
+          <button
+            type="button"
+            onClick={() => setShowSavedOnly((prev) => !prev)}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
+              showSavedOnly
+                ? 'bg-amber-50 border-amber-300 text-amber-900'
+                : 'bg-white border-zinc-300 text-slate-700 hover:bg-zinc-50'
+            }`}
+          >
+            <Bookmark
+              className={`w-3.5 h-3.5 ${showSavedOnly ? 'fill-amber-600 text-amber-600' : ''}`}
+            />
+            <span>Saved ({bookmarks.length})</span>
+          </button>
+        )}
       </div>
 
       {error && (
@@ -182,173 +378,574 @@ export function StatuteExplorerModule({
         </div>
       )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Provisions Index */}
-        <div className="lg:col-span-5 bg-white border border-zinc-200 rounded-xl overflow-hidden">
-          <div className="px-4 py-3 border-b border-zinc-200 flex items-center justify-between text-xs">
-            <span className="font-semibold text-slate-900">Provisions</span>
-            <span className="font-mono text-zinc-500 tabular-nums">{filteredStatutes.length}</span>
+      {/* ================================================================ */}
+      {/* TAB 1: Constitution of India Analyzer                            */}
+      {/* ================================================================ */}
+      {activeTab === 'constitution' && (
+        <div className="space-y-4">
+          <div className="flex flex-col md:flex-row md:items-center gap-3">
+            <div className="relative flex-1 max-w-md">
+              <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={constSearch}
+                onChange={(e) => setConstSearch(e.target.value)}
+                placeholder="Search Article 21, Writ Jurisdiction, Right to Privacy…"
+                aria-label="Search Constitutional Articles"
+                className="w-full pl-9 pr-4 py-2 text-sm rounded-lg border border-zinc-300 bg-white text-slate-900 placeholder:text-zinc-400"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {CONSTITUTION_PARTS.map((part) => (
+                <button
+                  key={part}
+                  type="button"
+                  onClick={() => setConstPart(part)}
+                  className={`px-2.5 py-1.5 text-[11px] font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
+                    constPart === part
+                      ? 'bg-slate-900 text-white'
+                      : 'bg-white border border-zinc-200 text-zinc-600 hover:bg-zinc-50'
+                  }`}
+                >
+                  {part}
+                </button>
+              ))}
+            </div>
           </div>
 
-          {filteredStatutes.length === 0 ? (
-            <div className="p-8 text-center text-xs text-zinc-500">
-              No provisions match your current filter.
-            </div>
-          ) : (
-            <ul className="divide-y divide-zinc-100 max-h-[600px] overflow-y-auto">
-              {filteredStatutes.map((entry) => {
-                const isSelected = activeStatute?.id === entry.id;
-                const isSaved = bookmarkMap.has(entry.id);
-                return (
-                  <li key={entry.id}>
-                    <button
-                      type="button"
-                      onClick={() => setSelectedId(entry.id)}
-                      className={`w-full text-left px-4 py-3.5 transition-colors cursor-pointer ${
-                        isSelected ? 'bg-slate-50' : 'hover:bg-zinc-50'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono text-xs font-semibold text-amber-800">
-                          {entry.citation}
-                        </span>
-                        {isSaved && (
-                          <span className="text-[11px] font-medium text-slate-600">Saved</span>
-                        )}
-                      </div>
-                      <p className="text-sm font-medium text-slate-900 mt-1">{entry.title}</p>
-                      <p className="text-[11px] text-zinc-500 mt-0.5">
-                        {entry.actName}
-                        {entry.formerRef ? ` · formerly ${entry.formerRef}` : ''}
-                      </p>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </div>
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+            {/* Article Index */}
+            <aside className="lg:col-span-4 bg-white border border-zinc-200 rounded-xl overflow-hidden">
+              <div className="px-4 py-3 border-b border-zinc-200 flex items-center justify-between text-xs">
+                <span className="font-semibold text-slate-900">Articles</span>
+                <span className="font-mono text-zinc-500 tabular-nums">
+                  {filteredArticles.length}
+                </span>
+              </div>
+              {filteredArticles.length === 0 ? (
+                <p className="p-6 text-xs text-zinc-500 text-center">
+                  No matching Constitutional Articles found.
+                </p>
+              ) : (
+                <ul className="divide-y divide-zinc-100 max-h-[640px] overflow-y-auto">
+                  {filteredArticles.map((art) => {
+                    const selected = activeArticle?.id === art.id;
+                    const saved = bookmarkMap.has(art.id);
+                    return (
+                      <li key={art.id}>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedArticleId(art.id)}
+                          className={`w-full text-left px-4 py-3.5 transition-colors cursor-pointer ${
+                            selected ? 'bg-slate-50' : 'hover:bg-zinc-50'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono text-xs font-semibold text-amber-800">
+                              {art.articleNumber}
+                            </span>
+                            {saved && (
+                              <span className="text-[11px] font-medium text-slate-500">Saved</span>
+                            )}
+                          </div>
+                          <p className="text-xs font-semibold text-slate-900 mt-1">{art.title}</p>
+                          <p className="text-[11px] text-zinc-500 mt-0.5 truncate">{art.part}</p>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </aside>
 
-        {/* Selected Provision Detail + AI Scholar Explanation */}
-        <div className="lg:col-span-7 bg-white border border-zinc-200 rounded-xl p-6 space-y-6">
-          {!activeStatute ? (
-            <div className="py-12 text-center text-sm text-zinc-500">
-              <BookOpen className="w-8 h-8 text-zinc-300 mx-auto mb-2" />
-              Select a provision from the index to inspect key principles and landmark cases.
-            </div>
-          ) : (
-            <>
-              <div className="pb-5 border-b border-zinc-200">
-                <div className="flex items-start justify-between gap-4">
-                  <div>
-                    <p className="text-xs font-mono text-amber-800">
-                      {activeStatute.citation}
-                      {activeStatute.formerRef ? ` (formerly ${activeStatute.formerRef})` : ''}
-                    </p>
-                    <h2 className="mt-1 font-display text-2xl font-semibold text-slate-900">
-                      {activeStatute.title}
-                    </h2>
-                    <p className="mt-1 text-xs text-zinc-500">
-                      {activeStatute.actName} · {activeStatute.category} · Enacted{' '}
-                      {activeStatute.year}
-                    </p>
+            {/* Article Detail */}
+            <section className="lg:col-span-8 bg-white border border-zinc-200 rounded-xl p-6 space-y-6">
+              {!activeArticle ? (
+                <div className="py-12 text-center text-xs text-zinc-500">
+                  Select an Article to inspect its text, rights impact, and Supreme Court cases.
+                </div>
+              ) : (
+                <>
+                  <div className="pb-5 border-b border-zinc-200 flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+                    <div>
+                      <p className="text-xs font-mono text-amber-800">
+                        {activeArticle.articleNumber} · {activeArticle.part}
+                      </p>
+                      <h2 className="mt-1 font-display text-2xl font-semibold text-slate-900">
+                        {activeArticle.title}
+                      </h2>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void fetchRecentJudgments(
+                            `${activeArticle.articleNumber} Constitution of India ${activeArticle.title}`
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-zinc-300 bg-white text-slate-800 hover:bg-zinc-50 cursor-pointer whitespace-nowrap"
+                      >
+                        <Globe className="w-3.5 h-3.5 text-amber-700" />
+                        <span>Recent rulings</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => void handleBookmarkArticle(activeArticle)}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border cursor-pointer whitespace-nowrap ${
+                          bookmarkMap.has(activeArticle.id)
+                            ? 'bg-amber-50 border-amber-300 text-amber-900'
+                            : 'bg-white border-zinc-300 text-slate-700 hover:bg-zinc-50'
+                        }`}
+                      >
+                        <Bookmark
+                          className={`w-3.5 h-3.5 ${
+                            bookmarkMap.has(activeArticle.id)
+                              ? 'fill-amber-600 text-amber-600'
+                              : ''
+                          }`}
+                        />
+                        <span>{bookmarkMap.has(activeArticle.id) ? 'Saved' : 'Save'}</span>
+                      </button>
+                    </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void handleToggleBookmark(activeStatute)}
-                    aria-label={
-                      bookmarkMap.has(activeStatute.id) ? 'Remove bookmark' : 'Bookmark statute'
+
+                  {/* Constitutional Article Text */}
+                  <div className="space-y-1.5">
+                    <h3 className="text-xs font-semibold text-slate-900">
+                      Constitutional text
+                    </h3>
+                    <blockquote className="rounded-xl bg-zinc-50 border border-zinc-200 px-5 py-4 font-display text-[15px] text-slate-800 leading-relaxed">
+                      “{activeArticle.articleText}”
+                    </blockquote>
+                  </div>
+
+                  {/* Plain-English Breakdown & Fundamental Rights Impact */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                    <div className="space-y-1.5">
+                      <h3 className="text-xs font-semibold text-slate-900">
+                        Plain-English breakdown
+                      </h3>
+                      <p className="text-sm text-zinc-700 leading-relaxed">
+                        {activeArticle.plainEnglish}
+                      </p>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <h3 className="text-xs font-semibold text-slate-900">
+                        Fundamental Rights impact
+                      </h3>
+                      <p className="text-sm text-zinc-700 leading-relaxed">
+                        {activeArticle.fundamentalRightsImpact}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Landmark Supreme Court Judgments */}
+                  <div className="space-y-2.5 pt-2 border-t border-zinc-100">
+                    <h3 className="text-xs font-semibold text-slate-900">
+                      Landmark Supreme Court judgments
+                    </h3>
+                    <ul className="divide-y divide-zinc-100 border border-zinc-200 rounded-xl overflow-hidden">
+                      {activeArticle.landmarkCases.map((c) => (
+                        <li key={c.caseName} className="px-4 py-3 bg-white">
+                          <div className="flex items-baseline justify-between gap-3">
+                            <p className="text-xs font-semibold text-slate-900">{c.caseName}</p>
+                            <span className="font-mono text-[11px] text-amber-800 tabular-nums shrink-0">
+                              {c.year}
+                            </span>
+                          </div>
+                          <p className="text-xs text-zinc-600 mt-1 leading-relaxed">
+                            {c.principle}
+                          </p>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+
+                  {/* Scenario Question Explainer */}
+                  <div className="pt-4 border-t border-zinc-200 space-y-3">
+                    <h3 className="text-xs font-semibold text-slate-900">
+                      Ask about a scenario under {activeArticle.articleNumber}
+                    </h3>
+                    <form onSubmit={handleExplainArticle} className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="text"
+                        value={articleQuestion}
+                        onChange={(e) => setArticleQuestion(e.target.value)}
+                        placeholder={`e.g. How does ${activeArticle.articleNumber} apply to internet shutdowns or writ maintainability?`}
+                        className="flex-1 rounded-lg border border-zinc-300 px-3.5 py-2 text-xs text-slate-900 placeholder:text-zinc-400"
+                      />
+                      <button
+                        type="submit"
+                        disabled={explainingArticle}
+                        className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                      >
+                        {explainingArticle ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                            <span>Analyzing…</span>
+                          </>
+                        ) : (
+                          <>
+                            <Send className="w-3.5 h-3.5" />
+                            <span>Explain</span>
+                          </>
+                        )}
+                      </button>
+                    </form>
+
+                    {articleExplanations[activeArticle.id] && (
+                      <div className="rounded-xl border border-zinc-200 bg-zinc-50 p-4 legal-prose text-[13px]">
+                        <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                          {articleExplanations[activeArticle.id]}
+                        </ReactMarkdown>
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+            </section>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================ */}
+      {/* TAB 2: Old Law <-> New Law Cross-Reference Table                 */}
+      {/* ================================================================ */}
+      {activeTab === 'crossref' && (
+        <div className="space-y-4">
+          <div className="bg-white border border-zinc-200 rounded-xl p-5 space-y-4">
+            <div className="flex flex-col md:flex-row md:items-center gap-3">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={xrefSearch}
+                  onChange={(e) => setXrefSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && filteredXrefRows.length === 0) {
+                      void handleDynamicCrossRefLookup();
                     }
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer shrink-0 ${
-                      bookmarkMap.has(activeStatute.id)
-                        ? 'bg-amber-50 border-amber-300 text-amber-900'
-                        : 'bg-white border-zinc-300 text-slate-700 hover:bg-zinc-50'
+                  }}
+                  placeholder='Search "420 IPC", "Cheating", "Electronic Evidence", "Anticipatory Bail", "103 BNS"…'
+                  aria-label="Search legacy and new Indian criminal law sections"
+                  className="w-full pl-9 pr-4 py-2 text-sm rounded-lg border border-zinc-300 bg-white text-slate-900 placeholder:text-zinc-400"
+                />
+              </div>
+
+              <button
+                type="button"
+                onClick={() => void handleDynamicCrossRefLookup()}
+                disabled={lookingUpXref || !xrefSearch.trim()}
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                {lookingUpXref ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                    <span>Mapping…</span>
+                  </>
+                ) : (
+                  <>
+                    <ArrowLeftRight className="w-3.5 h-3.5 text-amber-400" />
+                    <span>AI Convert Section</span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(['All', 'IPC ↔ BNS', 'CrPC ↔ BNSS', 'IEA ↔ BSA'] as const).map((pair) => (
+                  <button
+                    key={pair}
+                    type="button"
+                    onClick={() => setXrefPair(pair)}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-lg cursor-pointer transition-colors whitespace-nowrap ${
+                      xrefPair === pair
+                        ? 'bg-slate-900 text-white'
+                        : 'bg-zinc-100 text-zinc-700 hover:bg-zinc-200/70'
                     }`}
                   >
-                    <Bookmark
-                      className={`w-3.5 h-3.5 ${
-                        bookmarkMap.has(activeStatute.id) ? 'fill-amber-600 text-amber-600' : ''
-                      }`}
-                    />
-                    <span>{bookmarkMap.has(activeStatute.id) ? 'Saved' : 'Save'}</span>
+                    {pair}
                   </button>
-                </div>
-                <p className="mt-4 text-sm text-zinc-700 leading-relaxed">{activeStatute.summary}</p>
+                ))}
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
-                <div>
-                  <h3 className="text-xs font-semibold text-slate-900 mb-2">Key takeaways</h3>
-                  <ul className="space-y-1.5 text-xs text-zinc-700 leading-relaxed list-disc pl-4">
-                    {activeStatute.keyTakeaways.map((point) => (
-                      <li key={point}>{point}</li>
-                    ))}
-                  </ul>
-                </div>
-
-                <div>
-                  <h3 className="text-xs font-semibold text-slate-900 mb-2">
-                    Landmark judgments
-                  </h3>
-                  <ul className="space-y-1.5 text-xs text-zinc-700 leading-relaxed list-disc pl-4">
-                    {activeStatute.landmarkCases.map((c) => (
-                      <li key={c}>{c}</li>
-                    ))}
-                  </ul>
-                </div>
-              </div>
-
-              {/* Live AI Provision Explainer */}
-              <div className="pt-5 border-t border-zinc-200 space-y-4">
-                <div>
-                  <h3 className="font-display text-base font-semibold text-slate-900">
-                    Deep analysis
-                  </h3>
-                  <p className="text-xs text-zinc-500 mt-0.5">
-                    Request an expanded commentary or ask how this provision applies to your fact
-                    pattern.
-                  </p>
-                </div>
-
-                <form onSubmit={handleExplain} className="flex flex-col sm:flex-row gap-2">
-                  <input
-                    type="text"
-                    value={customQuestion}
-                    onChange={(e) => setCustomQuestion(e.target.value)}
-                    placeholder="Optional: ask a specific scenario question about this provision…"
-                    className="flex-1 rounded-lg border border-zinc-300 px-3.5 py-2 text-xs text-slate-900 placeholder:text-zinc-400 focus:border-slate-900"
-                  />
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-500">
+                <span>Quick lookup:</span>
+                {['420 IPC', 'Electronic Evidence', 'Anticipatory Bail', '498A'].map((term) => (
                   <button
-                    type="submit"
-                    disabled={explaining}
-                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
+                    key={term}
+                    type="button"
+                    onClick={() => setXrefSearch(term)}
+                    className="underline underline-offset-2 text-slate-700 hover:text-amber-700 cursor-pointer"
                   >
-                    {explaining ? (
-                      <>
-                        <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
-                        <span>Explaining…</span>
-                      </>
-                    ) : (
-                      <>
-                        <Send className="w-3.5 h-3.5" />
-                        <span>Explain provision</span>
-                      </>
-                    )}
+                    {term}
                   </button>
-                </form>
-
-                {aiExplanation[activeStatute.id] && (
-                  <div className="rounded-xl border border-zinc-200 bg-zinc-50 p-4 legal-prose text-[13px]">
-                    <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                      {aiExplanation[activeStatute.id]}
-                    </ReactMarkdown>
-                  </div>
-                )}
+                ))}
               </div>
-            </>
+            </div>
+          </div>
+
+          <section className="bg-white border border-zinc-200 rounded-xl overflow-hidden">
+            <div className="px-5 py-3 border-b border-zinc-200 flex items-center justify-between text-xs">
+              <span className="font-semibold text-slate-900">
+                Side-by-side statutory comparison (effective 1 July 2024)
+              </span>
+              <span className="font-mono text-zinc-500 tabular-nums">
+                {filteredXrefRows.length} entries
+              </span>
+            </div>
+
+            {filteredXrefRows.length === 0 ? (
+              <div className="p-10 text-center space-y-3">
+                <p className="text-sm font-medium text-slate-800">
+                  No instant table match for “{xrefSearch}”
+                </p>
+                <p className="text-xs text-zinc-500">
+                  Click AI Convert Section to generate a structured IPC/CrPC/IEA ↔ BNS/BNSS/BSA
+                  mapping right inside this table.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void handleDynamicCrossRefLookup()}
+                  disabled={lookingUpXref}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 cursor-pointer"
+                >
+                  <ArrowLeftRight className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Convert “{xrefSearch}”</span>
+                </button>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-zinc-200 bg-zinc-50 text-[11px] font-semibold text-zinc-600">
+                      <th className="py-3 pl-5 pr-3 whitespace-nowrap">Code Pair & Offence</th>
+                      <th className="py-3 px-3 whitespace-nowrap">Old Section</th>
+                      <th className="py-3 px-3 whitespace-nowrap">New Section</th>
+                      <th className="py-3 px-3 min-w-[260px]">Key Changes / Amendments</th>
+                      <th className="py-3 px-3 min-w-[200px]">Punishment / Procedure</th>
+                      <th className="py-3 pl-3 pr-5 text-right whitespace-nowrap">Rulings</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-100 text-xs align-top">
+                    {filteredXrefRows.map((row) => (
+                      <tr key={row.id} className="hover:bg-zinc-50/70 transition-colors">
+                        <td className="py-3.5 pl-5 pr-3">
+                          <p className="font-semibold text-slate-900">{row.offenceOrTopic}</p>
+                          <p className="text-[11px] text-zinc-500 mt-0.5">{row.pair}</p>
+                        </td>
+                        <td className="py-3.5 px-3 font-mono text-[12px] text-zinc-700 whitespace-nowrap">
+                          {row.oldSection}
+                        </td>
+                        <td className="py-3.5 px-3 font-mono text-[12px] font-semibold text-amber-800 whitespace-nowrap">
+                          {row.newSection}
+                        </td>
+                        <td className="py-3.5 px-3 text-zinc-700 leading-relaxed">
+                          {row.keyChanges}
+                        </td>
+                        <td className="py-3.5 px-3 text-zinc-600 leading-relaxed">
+                          {row.punishmentOrProcedure}
+                        </td>
+                        <td className="py-3.5 pl-3 pr-5 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void fetchRecentJudgments(
+                                `${row.newSection} ${row.oldSection} ${row.offenceOrTopic}`
+                              )
+                            }
+                            className="inline-flex items-center gap-1 text-xs font-medium text-slate-700 hover:text-amber-700 cursor-pointer"
+                          >
+                            <Globe className="w-3.5 h-3.5" />
+                            <span>Search</span>
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* ================================================================ */}
+      {/* TAB 3: Live Case Law Grounding (Google Search)                   */}
+      {/* ================================================================ */}
+      {activeTab === 'caselaw' && (
+        <div className="space-y-5">
+          <div className="bg-white border border-zinc-200 rounded-xl p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h2 className="font-display text-lg font-semibold text-slate-900">
+                  Live Supreme Court & High Court Case Law
+                </h2>
+                <p className="text-xs text-zinc-500 mt-0.5">
+                  Powered by live Google Search grounding with clickable source links.
+                </p>
+              </div>
+              <select
+                value={courtFilter}
+                onChange={(e) =>
+                  setCourtFilter(
+                    e.target.value as 'All Courts' | 'Supreme Court of India' | 'High Courts'
+                  )
+                }
+                aria-label="Filter court"
+                className="rounded-lg border border-zinc-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-900 shrink-0"
+              >
+                <option value="All Courts">All Courts</option>
+                <option value="Supreme Court of India">Supreme Court of India</option>
+                <option value="High Courts">High Courts</option>
+              </select>
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void fetchRecentJudgments();
+              }}
+              className="flex flex-col sm:flex-row gap-2.5"
+            >
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={caseQuery}
+                  onChange={(e) => setCaseQuery(e.target.value)}
+                  placeholder="Enter Article, BNS/BNSS/BSA section, Act, or legal doctrine…"
+                  aria-label="Search recent Indian court judgments"
+                  className="w-full pl-9 pr-4 py-2 text-sm rounded-lg border border-zinc-300 bg-white text-slate-900 placeholder:text-zinc-400"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={fetchingJudgments || !caseQuery.trim()}
+                className="inline-flex items-center justify-center gap-2 px-5 py-2 text-sm font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                {fetchingJudgments ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
+                    <span>Searching web…</span>
+                  </>
+                ) : (
+                  <>
+                    <Globe className="w-4 h-4 text-amber-400" />
+                    <span>Fetch Recent Judgments</span>
+                  </>
+                )}
+              </button>
+            </form>
+
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="text-zinc-500">Suggested searches:</span>
+              {CASE_LAW_SUGGESTIONS.map((topic) => (
+                <button
+                  key={topic}
+                  type="button"
+                  onClick={() => void fetchRecentJudgments(topic)}
+                  className="text-[11px] font-medium text-slate-700 hover:text-amber-700 underline underline-offset-2 cursor-pointer"
+                >
+                  {topic}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {fetchingJudgments && (
+            <div className="bg-white border border-zinc-200 rounded-xl p-10 text-center space-y-2">
+              <Loader2 className="w-6 h-6 animate-spin text-amber-700 mx-auto" />
+              <p className="text-sm font-medium text-slate-900">
+                Fetching recent Indian judgments via live web grounding…
+              </p>
+              <p className="text-xs text-zinc-500">
+                Collecting Supreme Court & High Court rulings and verifying source citations.
+              </p>
+            </div>
+          )}
+
+          {!fetchingJudgments && groundedResult && (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+              <article className="lg:col-span-8 bg-white border border-zinc-200 rounded-xl p-6 space-y-4">
+                <div className="pb-3 border-b border-zinc-200 flex flex-wrap items-baseline justify-between gap-2">
+                  <div>
+                    <p className="text-[11px] font-mono text-amber-800">
+                      {groundedResult.courtFilter} · Grounded via Google Search
+                    </p>
+                    <h3 className="mt-0.5 font-display text-xl font-semibold text-slate-900">
+                      {groundedResult.query}
+                    </h3>
+                  </div>
+                </div>
+
+                <div className="legal-prose text-[13.5px]">
+                  <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                    {groundedResult.summaryMarkdown}
+                  </ReactMarkdown>
+                </div>
+              </article>
+
+              <aside className="lg:col-span-4 bg-white border border-zinc-200 rounded-xl overflow-hidden">
+                <div className="px-4 py-3 border-b border-zinc-200 flex items-center justify-between text-xs">
+                  <span className="font-semibold text-slate-900">Grounded sources</span>
+                  <span className="font-mono text-zinc-500 tabular-nums">
+                    {groundedResult.sources.length}
+                  </span>
+                </div>
+
+                {groundedResult.sources.length === 0 ? (
+                  <p className="p-4 text-xs text-zinc-500">
+                    No direct external URLs were returned for this query. Try broadening the topic.
+                  </p>
+                ) : (
+                  <ul className="divide-y divide-zinc-100">
+                    {groundedResult.sources.map((src) => (
+                      <li key={src.url}>
+                        <a
+                          href={src.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="flex items-start justify-between gap-2 px-4 py-3 hover:bg-zinc-50 transition-colors"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-xs font-medium text-slate-900 leading-snug line-clamp-2">
+                              {src.title}
+                            </p>
+                            <p className="text-[11px] text-zinc-500 truncate mt-0.5 font-mono">
+                              {src.url}
+                            </p>
+                          </div>
+                          <ExternalLink className="w-3.5 h-3.5 text-zinc-400 shrink-0 mt-0.5" />
+                        </a>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </aside>
+            </div>
+          )}
+
+          {!fetchingJudgments && !groundedResult && (
+            <div className="bg-white border border-zinc-200 rounded-xl p-12 text-center">
+              <Globe className="w-8 h-8 text-zinc-300 mx-auto mb-3" />
+              <p className="text-sm font-medium text-slate-900">
+                Search live Indian case law
+              </p>
+              <p className="mt-1 text-xs text-zinc-500 max-w-md mx-auto">
+                Toggle “Fetch Recent Judgments” above or pick a topic to retrieve current Supreme
+                Court and High Court rulings with clickable source links.
+              </p>
+            </div>
           )}
         </div>
-      </div>
+      )}
     </div>
   );
 }

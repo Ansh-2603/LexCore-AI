@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
@@ -10,10 +10,18 @@ import {
 } from 'firebase/firestore';
 import {
   AlertCircle,
+  Check,
+  ExternalLink,
+  FileText,
+  Globe,
+  History,
   Loader2,
   MessageSquarePlus,
+  Paperclip,
+  Pencil,
   Send,
   Trash2,
+  X,
 } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
@@ -22,13 +30,15 @@ import {
   deleteChatSessionRecord,
   formatTimestamp,
   logActivity,
+  renameChatSessionRecord,
 } from '../lib/workspaceData';
-import { ChatMessage, ChatSession } from '../types/legal';
+import { AnalyzedDocument, ChatMessage, ChatSession } from '../types/legal';
 
 interface LegalChatModuleProps {
   uid: string;
   emailVerified: boolean;
   sessions: ChatSession[];
+  documents: AnalyzedDocument[];
   initialSessionId?: string;
 }
 
@@ -44,23 +54,54 @@ const PRACTICE_AREAS = [
   'Consumer & Labour',
 ];
 
-const STARTER_PROMPTS = [
-  'What is the statutory timeline for issuing a notice under Section 138 of the NI Act after cheque dishonour?',
-  'Are post-employment non-compete clauses enforceable in India under Section 27 of the Indian Contract Act?',
-  'Compare anticipatory bail provisions under Section 482 BNSS with former Section 438 CrPC.',
-  'What are the key consent and breach notification obligations under the DPDP Act, 2023?',
+const STARTER_PROMPTS_CITIZEN = [
+  'My landlord refused to return my security deposit after I vacated. What step-by-step legal options do I have in India?',
+  'Someone sent me a bounced cheque notice under Section 138. How many days do I have to reply and what should I do?',
+  'What are my basic rights if the police call me for questioning or try to arrest me?',
+  'Can my former employer stop me from joining a competitor company in India?',
 ];
+
+const STARTER_PROMPTS_ADVOCATE = [
+  'Analyze the distinction between Section 318(4) BNS and legacy Section 420 IPC regarding mens rea at inception in commercial breach disputes.',
+  'Compare staggered police custody remand under Section 187 BNSS against the legacy 15-day rule under Section 167 CrPC.',
+  'What are the admissibility requirements for WhatsApp and cloud records under Section 63 BSA compared with Section 65B IEA?',
+  'Evaluate maintainability of a High Court writ petition under Article 226 where an alternative statutory appeal exists.',
+];
+
+function parseGroundedCitation(entry: string): { title: string; url: string | null } {
+  const sepIdx = entry.lastIndexOf(' | ');
+  if (sepIdx !== -1) {
+    const title = entry.slice(0, sepIdx).trim();
+    const url = entry.slice(sepIdx + 3).trim();
+    if (/^https?:\/\//i.test(url)) {
+      return { title: title || url, url };
+    }
+  }
+  return { title: entry, url: null };
+}
 
 export function LegalChatModule({
   uid,
   emailVerified,
   sessions,
+  documents,
   initialSessionId,
 }: LegalChatModuleProps) {
   const [selectedSessionId, setSelectedSessionId] = useState<string>(
     initialSessionId || sessions[0]?.id || ''
   );
   const [practiceArea, setPracticeArea] = useState('General Indian Law');
+  const [mode, setMode] = useState<'citizen' | 'advocate'>('advocate');
+  const [verifyWithSearch, setVerifyWithSearch] = useState(true);
+  const [attachedDocId, setAttachedDocId] = useState<string>('');
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const [mobileHistoryOpen, setMobileHistoryOpen] = useState(false);
+
+  // Rename / Delete state
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [inputText, setInputText] = useState('');
   const [sending, setSending] = useState(false);
@@ -94,7 +135,11 @@ export function LegalChatModule({
             id: d.id,
             ...(d.data() as Omit<ChatMessage, 'id'>),
           }))
-          .sort((a, b) => (a.createdAt?.toMillis() ?? Date.now()) - (b.createdAt?.toMillis() ?? Date.now()));
+          .sort(
+            (a, b) =>
+              (a.createdAt?.toMillis() ?? Date.now()) -
+              (b.createdAt?.toMillis() ?? Date.now())
+          );
         setMessages(items);
       },
       (err) => {
@@ -111,29 +156,79 @@ export function LegalChatModule({
   }, [messages, sending]);
 
   const activeSession = sessions.find((s) => s.id === selectedSessionId) || null;
+  const attachedDoc = useMemo(
+    () => documents.find((d) => d.id === attachedDocId) || null,
+    [documents, attachedDocId]
+  );
+
+  const starterPrompts =
+    mode === 'citizen' ? STARTER_PROMPTS_CITIZEN : STARTER_PROMPTS_ADVOCATE;
 
   const handleNewSession = () => {
     setSelectedSessionId('');
     setMessages([]);
     setError('');
+    setRenamingId(null);
+    setConfirmDeleteId(null);
+    setMobileHistoryOpen(false);
+  };
+
+  const handleStartRename = (session: ChatSession) => {
+    setRenamingId(session.id);
+    setRenameValue(session.title);
+    setConfirmDeleteId(null);
+  };
+
+  const handleSaveRename = async (session: ChatSession) => {
+    const clean = renameValue.trim();
+    if (!clean) {
+      setRenamingId(null);
+      return;
+    }
+    setError('');
+    try {
+      await renameChatSessionRecord({
+        sessionId: session.id,
+        title: clean,
+        practiceArea: session.practiceArea,
+      });
+      setRenamingId(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to rename session.');
+    }
+  };
+
+  const handleDeleteSession = async (sessionId: string) => {
+    setError('');
+    try {
+      await deleteChatSessionRecord(sessionId);
+      setConfirmDeleteId(null);
+      if (selectedSessionId === sessionId) {
+        const remaining = sessions.filter((s) => s.id !== sessionId);
+        setSelectedSessionId(remaining[0]?.id || '');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete session.');
+    }
   };
 
   const handleSend = async (promptOverride?: string) => {
     const queryText = (promptOverride ?? inputText).trim();
     if (!queryText || sending) return;
     if (!emailVerified) {
-      setError('Please verify your email address before saving new chat sessions.');
+      setError('Please verify your email address before saving chat sessions.');
       return;
     }
 
     setError('');
     setSending(true);
     setInputText('');
+    setAttachMenuOpen(false);
 
     try {
       let currentSessionId = selectedSessionId;
       let currentCount = activeSession?.messageCount || messages.length;
-      let sessionArea = activeSession?.practiceArea || practiceArea;
+      const sessionArea = activeSession?.practiceArea || practiceArea;
 
       if (!currentSessionId) {
         const title = queryText.length > 72 ? `${queryText.slice(0, 69)}…` : queryText;
@@ -148,7 +243,7 @@ export function LegalChatModule({
           ownerId: uid,
           actionType: 'chat',
           title,
-          detail: `${sessionArea} query started`,
+          detail: `${mode === 'citizen' ? 'Citizen Mode' : 'Advocate Mode'}${attachedDoc ? ` · Attached: ${attachedDoc.title}` : ''}`,
           riskLevel: 'None',
           targetModule: 'chat',
           targetId: currentSessionId,
@@ -164,7 +259,7 @@ export function LegalChatModule({
         ownerId: uid,
         sessionId: currentSessionId,
         role: 'user',
-        content: queryText,
+        content: attachedDoc ? `[Context: ${attachedDoc.title}]\n${queryText}` : queryText,
         citations: [],
         nextMessageCount: currentCount + 1,
       });
@@ -175,6 +270,23 @@ export function LegalChatModule({
         body: JSON.stringify({
           messages: historyPayload,
           practiceArea: sessionArea,
+          mode,
+          useSearchGrounding: verifyWithSearch,
+          attachedDocument: attachedDoc
+            ? {
+                title: attachedDoc.title,
+                docType: attachedDoc.docType,
+                jurisdiction: attachedDoc.jurisdiction,
+                effectiveDate: attachedDoc.effectiveDate,
+                summary: attachedDoc.summary,
+                overallRisk: attachedDoc.overallRisk,
+                parties: attachedDoc.parties,
+                deadlines: attachedDoc.deadlines,
+                flaggedClauses: attachedDoc.flaggedClauses,
+                missingProtections: attachedDoc.missingProtections,
+                sourceExcerpt: attachedDoc.sourceExcerpt,
+              }
+            : null,
         }),
       });
 
@@ -203,36 +315,205 @@ export function LegalChatModule({
     }
   };
 
-  const handleDeleteSession = async (sessionId: string) => {
-    setError('');
-    try {
-      await deleteChatSessionRecord(sessionId);
-      if (selectedSessionId === sessionId) {
-        const remaining = sessions.filter((s) => s.id !== sessionId);
-        setSelectedSessionId(remaining[0]?.id || '');
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to delete session.');
-    }
-  };
+  const renderSessionList = () => (
+    <div className="flex flex-col h-full">
+      <div className="px-4 py-3 border-b border-zinc-200 flex items-center justify-between shrink-0">
+        <span className="text-xs font-semibold text-slate-900">Chat history</span>
+        <span className="text-[11px] font-mono text-zinc-500 tabular-nums">{sessions.length}</span>
+      </div>
+
+      {sessions.length === 0 ? (
+        <div className="p-5 text-xs text-zinc-500 leading-relaxed">
+          Your legal consultations are saved automatically. Create a session by asking any question.
+        </div>
+      ) : (
+        <div className="flex-1 overflow-y-auto divide-y divide-zinc-100">
+          {sessions.map((s) => {
+            const isActive = s.id === selectedSessionId;
+            const isRenaming = renamingId === s.id;
+            const isConfirmingDelete = confirmDeleteId === s.id;
+
+            return (
+              <div
+                key={s.id}
+                className={`group px-3.5 py-3 transition-colors ${
+                  isActive ? 'bg-slate-50' : 'hover:bg-zinc-50'
+                }`}
+              >
+                {isRenaming ? (
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={renameValue}
+                      onChange={(e) => setRenameValue(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') void handleSaveRename(s);
+                        if (e.key === 'Escape') setRenamingId(null);
+                      }}
+                      autoFocus
+                      aria-label="Rename chat session"
+                      className="flex-1 min-w-0 rounded border border-zinc-300 bg-white px-2 py-1 text-xs text-slate-900"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveRename(s)}
+                      aria-label="Save name"
+                      className="p-1 text-emerald-700 hover:bg-emerald-50 rounded cursor-pointer"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRenamingId(null)}
+                      aria-label="Cancel rename"
+                      className="p-1 text-zinc-500 hover:bg-zinc-100 rounded cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ) : isConfirmingDelete ? (
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="text-red-800 font-medium truncate">Delete session?</span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteSession(s.id)}
+                        className="px-2 py-0.5 rounded bg-red-700 text-white font-medium hover:bg-red-800 cursor-pointer"
+                      >
+                        Delete
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(null)}
+                        className="px-2 py-0.5 rounded border border-zinc-300 bg-white text-zinc-700 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex items-start justify-between gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedSessionId(s.id);
+                        setMobileHistoryOpen(false);
+                      }}
+                      className="flex-1 text-left min-w-0 cursor-pointer"
+                    >
+                      <p
+                        className={`text-xs truncate ${
+                          isActive ? 'font-semibold text-slate-900' : 'font-medium text-slate-700'
+                        }`}
+                      >
+                        {s.title}
+                      </p>
+                      <p className="text-[11px] text-zinc-500 mt-0.5 truncate">
+                        {s.practiceArea} · {formatTimestamp(s.updatedAt)}
+                      </p>
+                    </button>
+
+                    <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleStartRename(s)}
+                        aria-label={`Rename ${s.title}`}
+                        title="Rename session"
+                        className="p-1 text-zinc-400 hover:text-slate-900 cursor-pointer"
+                      >
+                        <Pencil className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmDeleteId(s.id);
+                          setRenamingId(null);
+                        }}
+                        aria-label={`Delete ${s.title}`}
+                        title="Delete session"
+                        className="p-1 text-zinc-400 hover:text-red-700 cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
 
   return (
-    <div className="flex flex-col h-[calc(100vh-148px)] min-h-[560px]">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-zinc-200 shrink-0">
+    <div className="flex flex-col h-[calc(100vh-148px)] min-h-[580px]">
+      {/* Top Bar: Title + Mode Toggle + Search Verification + Practice Area + New Session */}
+      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 pb-4 border-b border-zinc-200 shrink-0">
         <div>
           <h1 className="font-display text-2xl font-semibold text-slate-900">Legal AI Chat</h1>
           <p className="text-xs text-zinc-500 mt-0.5">
-            Indian law research grounded in the Constitution, BNS/BNSS/BSA, and statutory codes.
+            {mode === 'citizen'
+              ? 'Citizen Mode: plain-English explanations and step-by-step next actions.'
+              : 'Advocate / Student Mode: formal statutory citations across BNS/BNSS/BSA & legacy codes.'}
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {/* Citizen vs Advocate / Student Mode Toggle */}
+          <div
+            role="group"
+            aria-label="Response mode"
+            className="flex items-center p-0.5 bg-zinc-100 border border-zinc-200 rounded-lg"
+          >
+            <button
+              type="button"
+              onClick={() => setMode('citizen')}
+              aria-pressed={mode === 'citizen'}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                mode === 'citizen'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-zinc-600 hover:text-slate-900'
+              }`}
+            >
+              Citizen Mode
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode('advocate')}
+              aria-pressed={mode === 'advocate'}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                mode === 'advocate'
+                  ? 'bg-slate-900 text-white shadow-xs'
+                  : 'text-zinc-600 hover:text-slate-900'
+              }`}
+            >
+              Advocate / Student
+            </button>
+          </div>
+
+          {/* Grounded Citation Verification Toggle */}
+          <button
+            type="button"
+            onClick={() => setVerifyWithSearch((prev) => !prev)}
+            aria-pressed={verifyWithSearch}
+            title="Verify case citations via Google Search grounding"
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
+              verifyWithSearch
+                ? 'bg-amber-50 border-amber-300 text-amber-900'
+                : 'bg-white border-zinc-300 text-zinc-600 hover:bg-zinc-50'
+            }`}
+          >
+            <Globe className="w-3.5 h-3.5" />
+            <span>Verify citations: {verifyWithSearch ? 'On' : 'Off'}</span>
+          </button>
+
           <select
             value={activeSession ? activeSession.practiceArea : practiceArea}
             onChange={(e) => setPracticeArea(e.target.value)}
             disabled={Boolean(activeSession)}
             aria-label="Practice area"
-            className="text-xs font-medium rounded-lg border border-zinc-300 bg-white px-3 py-2 text-slate-900 disabled:bg-zinc-50 disabled:text-zinc-600"
+            className="text-xs font-medium rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 text-slate-900 disabled:bg-zinc-50 disabled:text-zinc-600"
           >
             {PRACTICE_AREAS.map((area) => (
               <option key={area} value={area}>
@@ -243,93 +524,79 @@ export function LegalChatModule({
 
           <button
             type="button"
+            onClick={() => setMobileHistoryOpen((prev) => !prev)}
+            className="lg:hidden inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-zinc-300 bg-white text-slate-800 cursor-pointer whitespace-nowrap"
+          >
+            <History className="w-3.5 h-3.5" />
+            <span>History</span>
+          </button>
+
+          <button
+            type="button"
             onClick={handleNewSession}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
             <MessageSquarePlus className="w-3.5 h-3.5 text-amber-400" />
-            <span>New session</span>
+            <span>New chat</span>
           </button>
         </div>
       </div>
 
-      <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4 pt-4 min-h-0">
-        {/* Session History Column */}
+      {/* Main Split: History Sidebar + Conversation */}
+      <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4 pt-4 min-h-0 relative">
+        {/* Desktop History Sidebar */}
         <aside className="hidden lg:flex lg:col-span-3 flex-col bg-white border border-zinc-200 rounded-xl overflow-hidden min-h-0">
-          <div className="px-4 py-3 border-b border-zinc-200 flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-900">Sessions</span>
-            <span className="text-[11px] font-mono text-zinc-500 tabular-nums">
-              {sessions.length}
-            </span>
-          </div>
-
-          {sessions.length === 0 ? (
-            <div className="p-5 text-xs text-zinc-500 leading-relaxed">
-              Your saved Indian law consultations will appear here automatically once you submit a
-              query.
-            </div>
-          ) : (
-            <div className="flex-1 overflow-y-auto divide-y divide-zinc-100">
-              {sessions.map((s) => {
-                const isActive = s.id === selectedSessionId;
-                return (
-                  <div
-                    key={s.id}
-                    className={`group px-4 py-3 transition-colors ${
-                      isActive ? 'bg-slate-50' : 'hover:bg-zinc-50'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setSelectedSessionId(s.id)}
-                        className="flex-1 text-left min-w-0 cursor-pointer"
-                      >
-                        <p
-                          className={`text-xs truncate ${
-                            isActive ? 'font-semibold text-slate-900' : 'font-medium text-slate-700'
-                          }`}
-                        >
-                          {s.title}
-                        </p>
-                        <p className="text-[11px] text-zinc-500 mt-0.5 truncate">
-                          {s.practiceArea} · {formatTimestamp(s.updatedAt)}
-                        </p>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteSession(s.id)}
-                        aria-label={`Delete ${s.title}`}
-                        className="opacity-0 group-hover:opacity-100 p-1 text-zinc-400 hover:text-red-700 transition-opacity cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
+          {renderSessionList()}
         </aside>
+
+        {/* Mobile History Drawer */}
+        {mobileHistoryOpen && (
+          <div className="lg:hidden fixed inset-0 z-50 flex">
+            <div
+              className="fixed inset-0 bg-slate-950/50"
+              onClick={() => setMobileHistoryOpen(false)}
+            />
+            <aside className="relative z-10 w-80 max-w-[85vw] bg-white h-full border-r border-zinc-200 flex flex-col">
+              <div className="px-4 py-3 border-b border-zinc-200 flex items-center justify-between">
+                <span className="text-xs font-semibold text-slate-900">Saved sessions</span>
+                <button
+                  type="button"
+                  onClick={() => setMobileHistoryOpen(false)}
+                  aria-label="Close history"
+                  className="p-1 text-zinc-500 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="flex-1 min-h-0">{renderSessionList()}</div>
+            </aside>
+          </div>
+        )}
 
         {/* Active Conversation Panel */}
         <section className="lg:col-span-9 flex flex-col bg-white border border-zinc-200 rounded-xl overflow-hidden min-h-0">
           <div ref={scrollRef} className="flex-1 overflow-y-auto px-5 py-5 space-y-5">
             {messages.length === 0 ? (
-              <div className="max-w-2xl mx-auto py-8">
-                <h2 className="font-display text-xl font-semibold text-slate-900">
-                  Ask an Indian law question
+              <div className="max-w-2xl mx-auto py-6">
+                <p className="text-xs font-mono text-amber-800 mb-1.5">
+                  {mode === 'citizen' ? 'Citizen Mode Active' : 'Advocate / Student Mode Active'}
+                </p>
+                <h2 className="font-display text-2xl font-semibold text-slate-900">
+                  {attachedDoc
+                    ? `Ask follow-up questions about “${attachedDoc.title}”`
+                    : 'Ask an Indian law question'}
                 </h2>
-                <p className="mt-1.5 text-sm text-zinc-600">
-                  Receive structured research notes referencing relevant Indian statutes, procedural
-                  timelines, and landmark Supreme Court principles.
+                <p className="mt-1.5 text-sm text-zinc-600 leading-relaxed">
+                  Complex replies follow a structured format: Legal Issue, Applicable Law (BNS/BNSS/BSA
+                  + IPC/CrPC/IEA equivalents), Analysis, and Recommended Next Steps.
                 </p>
 
                 <div className="mt-6 grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {STARTER_PROMPTS.map((prompt) => (
+                  {starterPrompts.map((prompt) => (
                     <button
                       key={prompt}
                       type="button"
-                      onClick={() => handleSend(prompt)}
+                      onClick={() => void handleSend(prompt)}
                       className="text-left p-4 rounded-xl border border-zinc-200 hover:border-amber-400 hover:bg-amber-50/30 transition-colors cursor-pointer"
                     >
                       <p className="text-xs font-medium text-slate-800 leading-relaxed">{prompt}</p>
@@ -338,85 +605,217 @@ export function LegalChatModule({
                 </div>
               </div>
             ) : (
-              messages.map((msg) => (
-                <div
-                  key={msg.id}
-                  className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
-                >
+              messages.map((msg) => {
+                const parsedSources = (msg.citations || []).map(parseGroundedCitation);
+                const linkSources = parsedSources.filter((s) => s.url);
+                const plainCitations = parsedSources.filter((s) => !s.url);
+
+                return (
                   <div
-                    className={`max-w-[88%] rounded-xl px-4 py-3 text-sm ${
-                      msg.role === 'user'
-                        ? 'bg-slate-900 text-white'
-                        : 'bg-zinc-50 border border-zinc-200 text-slate-800'
-                    }`}
+                    key={msg.id}
+                    className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
                   >
-                    {msg.role === 'assistant' ? (
-                      <>
-                        <div className="legal-prose text-[13.5px]">
-                          <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
-                        </div>
-                        {Array.isArray(msg.citations) && msg.citations.length > 0 && (
-                          <div className="mt-3 pt-2.5 border-t border-zinc-200 text-[11px] text-zinc-600">
-                            <span className="font-semibold text-slate-800">Citations: </span>
-                            {msg.citations.join(' · ')}
+                    <div
+                      className={`max-w-[90%] rounded-xl px-4 py-3 text-sm ${
+                        msg.role === 'user'
+                          ? 'bg-slate-900 text-white'
+                          : 'bg-zinc-50 border border-zinc-200 text-slate-800'
+                      }`}
+                    >
+                      {msg.role === 'assistant' ? (
+                        <>
+                          <div className="legal-prose text-[13.5px]">
+                            <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
                           </div>
-                        )}
-                      </>
-                    ) : (
-                      <p className="whitespace-pre-wrap leading-relaxed">{msg.content}</p>
-                    )}
+
+                          {linkSources.length > 0 && (
+                            <div className="mt-3 pt-2.5 border-t border-zinc-200 space-y-1.5">
+                              <p className="text-[11px] font-semibold text-slate-800">
+                                Verified web sources
+                              </p>
+                              <div className="flex flex-wrap gap-x-4 gap-y-1.5">
+                                {linkSources.map((src) => (
+                                  <a
+                                    key={src.url}
+                                    href={src.url!}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 text-[11px] text-amber-800 hover:underline max-w-[260px] truncate"
+                                  >
+                                    <span className="truncate">{src.title}</span>
+                                    <ExternalLink className="w-3 h-3 shrink-0" />
+                                  </a>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                          {plainCitations.length > 0 && (
+                            <div className="mt-3 pt-2.5 border-t border-zinc-200 text-[11px] text-zinc-600">
+                              <span className="font-semibold text-slate-800">Citations: </span>
+                              {plainCitations.map((c) => c.title).join(' · ')}
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <p className="whitespace-pre-wrap leading-relaxed">{msg.content}</p>
+                      )}
+                    </div>
                   </div>
-                </div>
-              ))
+                );
+              })
             )}
 
             {sending && (
               <div className="flex justify-start">
                 <div className="inline-flex items-center gap-2 rounded-xl bg-zinc-50 border border-zinc-200 px-4 py-2.5 text-xs text-zinc-600">
                   <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-700" />
-                  <span>Reviewing Indian statutes and jurisprudence…</span>
+                  <span>
+                    {verifyWithSearch
+                      ? 'Researching statutes & verifying citations online…'
+                      : 'Analyzing Indian law provisions…'}
+                  </span>
                 </div>
               </div>
             )}
           </div>
 
           {error && (
-            <div className="mx-5 mb-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+            <div className="mx-5 mb-2 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
               <span>{error}</span>
             </div>
           )}
 
-          {/* Composer */}
+          {/* Input Bar with "Attach Analyzed Document" Dropdown */}
           <form
             onSubmit={(e) => {
               e.preventDefault();
               void handleSend();
             }}
-            className="border-t border-zinc-200 p-3 bg-white flex items-end gap-2.5 shrink-0"
+            className="border-t border-zinc-200 p-3 bg-white space-y-2 shrink-0"
           >
-            <textarea
-              value={inputText}
-              onChange={(e) => setInputText(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
-                  void handleSend();
+            {attachedDoc && (
+              <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-amber-50/70 border border-amber-200 text-xs">
+                <div className="flex items-center gap-2 min-w-0">
+                  <FileText className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                  <span className="font-medium text-slate-900 truncate">
+                    Attached: {attachedDoc.title}
+                  </span>
+                  <span className="text-[11px] text-zinc-500 hidden sm:inline shrink-0">
+                    ({attachedDoc.docType})
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAttachedDocId('')}
+                  aria-label="Detach document"
+                  className="text-zinc-500 hover:text-slate-900 cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            <div className="flex items-end gap-2 relative">
+              {/* Attach Analyzed Document Dropdown Trigger */}
+              <div className="relative shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setAttachMenuOpen((prev) => !prev)}
+                  title="Attach Analyzed Document"
+                  aria-label="Attach Analyzed Document"
+                  className={`inline-flex items-center gap-1.5 px-3 py-2.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                    attachedDoc
+                      ? 'bg-amber-50 border-amber-300 text-amber-900'
+                      : 'bg-white border-zinc-300 text-slate-700 hover:bg-zinc-50'
+                  }`}
+                >
+                  <Paperclip className="w-4 h-4 shrink-0" />
+                  <span className="hidden sm:inline">Attach doc</span>
+                </button>
+
+                {attachMenuOpen && (
+                  <div className="absolute bottom-full left-0 mb-2 w-80 max-w-[82vw] bg-white border border-zinc-200 rounded-xl shadow-lg z-30 overflow-hidden">
+                    <div className="px-3.5 py-2.5 border-b border-zinc-100 flex items-center justify-between text-xs">
+                      <span className="font-semibold text-slate-900">
+                        Attach Analyzed Document
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setAttachMenuOpen(false)}
+                        className="text-zinc-400 hover:text-slate-700 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    {documents.length === 0 ? (
+                      <p className="p-4 text-xs text-zinc-500 leading-relaxed">
+                        No analyzed documents yet. Upload a contract or notice in the Document
+                        Analyzer first to ground your chat in it.
+                      </p>
+                    ) : (
+                      <div className="max-h-60 overflow-y-auto divide-y divide-zinc-100">
+                        {documents.map((docItem) => {
+                          const selected = docItem.id === attachedDocId;
+                          return (
+                            <button
+                              key={docItem.id}
+                              type="button"
+                              onClick={() => {
+                                setAttachedDocId(selected ? '' : docItem.id);
+                                setAttachMenuOpen(false);
+                              }}
+                              className={`w-full text-left px-3.5 py-2.5 hover:bg-zinc-50 transition-colors cursor-pointer ${
+                                selected ? 'bg-amber-50/60' : ''
+                              }`}
+                            >
+                              <p className="text-xs font-medium text-slate-900 truncate">
+                                {docItem.title}
+                              </p>
+                              <p className="text-[11px] text-zinc-500 truncate mt-0.5">
+                                {docItem.docType} · {docItem.jurisdiction}
+                              </p>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <textarea
+                value={inputText}
+                onChange={(e) => setInputText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    void handleSend();
+                  }
+                }}
+                rows={2}
+                placeholder={
+                  attachedDoc
+                    ? `Ask a follow-up question about “${attachedDoc.title}”…`
+                    : mode === 'citizen'
+                      ? 'Describe your situation in plain English…'
+                      : 'Ask a legal question, section comparison, or precedent query…'
                 }
-              }}
-              rows={2}
-              placeholder="Ask about BNS/BNSS provisions, contract enforceability, writ remedies, or limitation periods…"
-              aria-label="Legal query input"
-              className="flex-1 resize-none rounded-lg border border-zinc-300 px-3.5 py-2 text-sm text-slate-900 placeholder:text-zinc-400 focus:border-slate-900"
-            />
-            <button
-              type="submit"
-              disabled={sending || !inputText.trim()}
-              className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition-colors cursor-pointer disabled:opacity-50 shrink-0"
-            >
-              <Send className="w-4 h-4" />
-              <span className="hidden sm:inline">Send</span>
-            </button>
+                aria-label="Legal query input"
+                className="flex-1 resize-none rounded-lg border border-zinc-300 px-3.5 py-2 text-sm text-slate-900 placeholder:text-zinc-400 focus:border-slate-900"
+              />
+
+              <button
+                type="submit"
+                disabled={sending || !inputText.trim()}
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition-colors cursor-pointer disabled:opacity-50 shrink-0"
+              >
+                <Send className="w-4 h-4" />
+                <span className="hidden sm:inline">Send</span>
+              </button>
+            </div>
           </form>
         </section>
       </div>

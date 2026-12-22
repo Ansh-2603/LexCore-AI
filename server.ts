@@ -74,13 +74,40 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // 1. Legal AI Chat (Indian Law grounded counsel)
+  // 1. Legal AI Chat (Document-grounded, Citizen vs Advocate mode, optional Google Search grounding)
   app.post('/api/legal/chat', async (req: Request, res: Response) => {
     if (!requireApiKey(res)) return;
     try {
-      const { messages, practiceArea } = req.body as {
+      const { messages, practiceArea, mode, attachedDocument, useSearchGrounding } = req.body as {
         messages?: Array<{ role: string; content: string }>;
         practiceArea?: string;
+        mode?: 'citizen' | 'advocate';
+        useSearchGrounding?: boolean;
+        attachedDocument?: {
+          title?: string;
+          docType?: string;
+          jurisdiction?: string;
+          effectiveDate?: string;
+          summary?: string;
+          overallRisk?: string;
+          parties?: Array<{ name: string; role: string }>;
+          deadlines?: Array<{ label: string; dateOrWindow: string; significance: string }>;
+          flaggedClauses?: Array<{
+            heading: string;
+            severity: string;
+            exactQuote?: string;
+            issue: string;
+            recommendation: string;
+            redlineWording?: string;
+            indianLawRef: string;
+          }>;
+          missingProtections?: Array<{
+            clause: string;
+            importance: string;
+            suggestedFix: string;
+          }>;
+          sourceExcerpt?: string;
+        } | null;
       };
 
       if (!Array.isArray(messages) || messages.length === 0) {
@@ -91,53 +118,125 @@ async function startServer() {
       const cleanHistory = messages
         .slice(-12)
         .filter((m) => m && typeof m.content === 'string' && m.content.trim().length > 0)
-        .map((m) => `${m.role === 'assistant' ? 'LEXCORE AI' : 'USER'}: ${m.content.trim().slice(0, 4000)}`)
+        .map(
+          (m) =>
+            `${m.role === 'assistant' ? 'LEXCORE AI' : 'USER'}: ${m.content.trim().slice(0, 4000)}`
+        )
         .join('\n\n');
 
-      const systemInstruction = `You are LexCore AI, a rigorous Indian legal research assistant designed for advocates, in-house counsel, law students, and citizens.
+      const resolvedMode = mode === 'citizen' ? 'citizen' : 'advocate';
+      const modeInstructions =
+        resolvedMode === 'citizen'
+          ? `ACTIVE MODE: CITIZEN MODE
+- Use clear, plain, jargon-free English so a non-lawyer understands every right, risk, and option immediately.
+- Whenever you mention a legal term or section, briefly explain what it means in everyday language.
+- Emphasize practical, numbered step-by-step actions (documents to collect, where to file, realistic deadlines, and when to consult an Advocate).`
+          : `ACTIVE MODE: ADVOCATE / STUDENT MODE
+- Use formal, precise Indian legal terminology suitable for counsel briefing, litigation prep, or law school research.
+- Provide exact statutory sections, sub-sections, procedural rules (jurisdiction, maintainability, limitation period, burden of proof, cognizability/bailability where applicable), and verified Supreme Court / High Court precedents.
+- Highlight analytical nuances, statutory exceptions, and counter-arguments.`;
+
+      let docContextBlock = '';
+      if (attachedDocument && attachedDocument.title) {
+        const partiesText = (attachedDocument.parties || [])
+          .slice(0, 10)
+          .map((p) => `- ${p.name} (${p.role})`)
+          .join('\n');
+        const deadlinesText = (attachedDocument.deadlines || [])
+          .slice(0, 10)
+          .map((d) => `- ${d.label}: ${d.dateOrWindow} — ${d.significance}`)
+          .join('\n');
+        const clausesText = (attachedDocument.flaggedClauses || [])
+          .slice(0, 16)
+          .map(
+            (c) =>
+              `- [${c.severity}] ${c.heading} (${c.indianLawRef})\n  Quote: ${c.exactQuote || 'N/A'}\n  Issue: ${c.issue}\n  Recommendation: ${c.recommendation}${c.redlineWording ? `\n  Proposed Redline: ${c.redlineWording}` : ''}`
+          )
+          .join('\n');
+        const missingText = (attachedDocument.missingProtections || [])
+          .slice(0, 10)
+          .map((m) => `- ${m.clause}: ${m.importance} (Fix: ${m.suggestedFix})`)
+          .join('\n');
+
+        docContextBlock = `\n\nATTACHED ANALYZED DOCUMENT CONTEXT (ground your answer in this document whenever relevant):
+Title: ${attachedDocument.title}
+Classification: ${attachedDocument.docType || 'Legal Document'}
+Jurisdiction: ${attachedDocument.jurisdiction || 'India'}
+Effective Date: ${attachedDocument.effectiveDate || 'Not specified'}
+Overall Risk: ${attachedDocument.overallRisk || 'Not rated'}
+Executive Summary: ${attachedDocument.summary || ''}
+${partiesText ? `\nKey Parties:\n${partiesText}` : ''}
+${deadlinesText ? `\nCritical Deadlines:\n${deadlinesText}` : ''}
+${clausesText ? `\nAnalyzed Clauses:\n${clausesText}` : ''}
+${missingText ? `\nMissing Protections:\n${missingText}` : ''}
+${attachedDocument.sourceExcerpt ? `\nDocument Excerpt:\n${attachedDocument.sourceExcerpt.slice(0, 4500)}` : ''}`;
+      }
+
+      const systemInstruction = `You are LexCore AI, an authoritative Indian legal research assistant.
 Current practice focus: ${practiceArea || 'General Indian Law'}.
 
-Guidelines:
-- Anchor every analysis strictly in Indian law: Constitution of India, Bharatiya Nyaya Sanhita 2023 (BNS — noting former IPC equivalents where helpful), Bharatiya Nagarik Suraksha Sanhita 2023 (BNSS — noting CrPC equivalents), Bharatiya Sakshya Adhiniyam 2023 (BSA — noting Indian Evidence Act equivalents), Indian Contract Act 1872, Specific Relief Act 1963, Transfer of Property Act 1882, Arbitration and Conciliation Act 1996, Companies Act 2013, Insolvency and Bankruptcy Code 2016, Consumer Protection Act 2019, IT Act 2000, DPDP Act 2023, Negotiable Instruments Act 1881, and landmark Supreme Court of India / High Court rulings.
-- Never fabricate case names or section numbers. If unsure of an exact reporter citation, cite the statute and well-established legal principle clearly and flag that the citation should be verified against SCC/AIR.
-- Structure responses cleanly with concise markdown headings, bulleted steps, and practical nuances (limitation period, forum/jurisdiction, remedies).
-- End briefly noting that this is informational legal research and not legal advice from an enrolled Advocate.`;
+${modeInstructions}
 
+STRICT LEGAL CITATION & STRUCTURE RULES:
+1. Always cite specific Indian Acts, Sections, and Constitutional Articles relevant to the query.
+2. For criminal law, procedure, and evidence, explicitly reference BOTH the new 2023 codes effective 1 July 2024 — Bharatiya Nyaya Sanhita (BNS), Bharatiya Nagarik Suraksha Sanhita (BNSS), and Bharatiya Sakshya Adhiniyam (BSA) — AND their corresponding legacy IPC 1860, CrPC 1973, and Indian Evidence Act 1872 sections where applicable.
+3. NEVER fabricate, guess, or hallucinate case citations, judge names, years, or SCC/AIR reporter numbers. If you are unsure of a specific judgment citation, explicitly state that you cannot verify the exact citation without checking SCC/AIR/official court records (or rely strictly on verified Google Search results when search grounding is enabled).
+4. Structure every substantive/complex answer using these exact four markdown headings:
+   ### Legal Issue
+   ### Applicable Law
+   ### Analysis
+   ### Recommended Next Steps
+   (For brief follow-up clarifications, keep it concise while preserving statutory precision.)
+5. If a user attached an analyzed document, cite the specific clause headings and exact quotes from that document when answering.
+6. End with a single quiet sentence reminding the user that this is informational legal research and not legal advice from a qualified Advocate.`;
+
+      const enableSearch = useSearchGrounding !== false;
       const interaction = await ai.interactions.create({
         model: GEMINI_MODEL,
         system_instruction: systemInstruction,
-        input: `Conversation context:\n\n${cleanHistory}\n\nRespond to the user's latest legal query. Return JSON with "answer" (formatted in clean markdown) and "citations" (an array of 0 to 8 concise statute sections, Constitutional Articles, or landmark Supreme Court case references cited in your answer).`,
+        input: `Conversation context:\n\n${cleanHistory}${docContextBlock}\n\nProvide a clear, accurate response to the user's latest message following the required structure.`,
+        ...(enableSearch ? { tools: [{ type: 'google_search' as const }] } : {}),
         store: false,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'object',
-            properties: {
-              answer: { type: 'string' },
-              citations: {
-                type: 'array',
-                items: { type: 'string' },
-              },
-            },
-            required: ['answer', 'citations'],
-          },
-        },
       });
 
-      const parsed = safeJsonParse<{ answer: string; citations: string[] }>(
-        interaction.output_text,
-        {
-          answer: interaction.output_text?.trim() || 'No response generated.',
-          citations: [],
+      const answer = String(interaction.output_text || 'No response generated.').slice(0, 15500);
+
+      // Extract grounded web citation URLs if Google Search grounding ran
+      const sources: Array<{ url: string; title: string }> = [];
+      const seenUrls = new Set<string>();
+      for (const step of interaction.steps ?? []) {
+        if (step.type === 'model_output') {
+          for (const block of step.content ?? []) {
+            if (block.type === 'text') {
+              for (const ann of block.annotations ?? []) {
+                if (ann.type === 'url_citation' && ann.url && !seenUrls.has(ann.url)) {
+                  seenUrls.add(ann.url);
+                  let label = ann.url;
+                  try {
+                    label = new URL(ann.url).hostname.replace(/^www\./, '');
+                  } catch {
+                    // keep url
+                  }
+                  sources.push({
+                    url: ann.url,
+                    title: (ann.title || label).slice(0, 180),
+                  });
+                }
+              }
+            }
+          }
         }
-      );
+      }
+
+      // Extract up to 12 concise statutory citations / grounded labels for Firestore history
+      const citations = sources
+        .slice(0, 10)
+        .map((s) => `${s.title} | ${s.url}`.slice(0, 220));
 
       res.json({
-        answer: String(parsed.answer || '').slice(0, 15500),
-        citations: Array.isArray(parsed.citations)
-          ? parsed.citations.slice(0, 12).map((c) => String(c).slice(0, 220))
-          : [],
+        answer,
+        citations,
+        sources: sources.slice(0, 10),
       });
     } catch (error) {
       const { status, message } = formatAiError(error);
@@ -461,6 +560,161 @@ Examine the entire document carefully (even if scanned or multi-column) and prod
 
       res.json({
         explanation: String(interaction.output_text || 'No explanation generated.').slice(0, 12000),
+      });
+    } catch (error) {
+      const { status, message } = formatAiError(error);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // 3b. Live Case Law Grounding (Google Search grounding + url_citation links)
+  app.post('/api/legal/recent-judgments', async (req: Request, res: Response) => {
+    if (!requireApiKey(res)) return;
+    try {
+      const { query, courtFilter } = req.body as {
+        query?: string;
+        courtFilter?: string;
+      };
+
+      const cleanQuery = (query || '').trim();
+      if (cleanQuery.length < 2) {
+        res.status(400).json({ error: 'Enter a statute, Article, or legal topic to search recent rulings.' });
+        return;
+      }
+
+      const courtScope =
+        courtFilter && courtFilter !== 'All Courts'
+          ? `Focus specifically on rulings from the ${courtFilter}.`
+          : 'Cover notable recent rulings from the Supreme Court of India and major High Courts (Delhi, Bombay, Karnataka, Madras, Calcutta, etc.).';
+
+      const interaction = await ai.interactions.create({
+        model: GEMINI_MODEL,
+        system_instruction: `You are LexCore AI's Indian case law researcher. Use live Google Search results to pull recent, verifiable Indian Supreme Court and High Court judgments on the user's topic. ${courtScope}
+For each judgment you summarize, state clearly: Case Name, Court, Year/Date (only if verified in search results), Relevant Statutory Provision / Article, and a concise 2-3 sentence Holding / Takeaway. Never fabricate case numbers, judges, or reporter citations. Format in crisp, scannable Markdown.`,
+        input: `Find recent and notable Indian Supreme Court and High Court judgments relating to: "${cleanQuery}". Highlight practical legal impact.`,
+        tools: [{ type: 'google_search' }],
+        store: false,
+      });
+
+      const sources: Array<{ url: string; title: string }> = [];
+      const seen = new Set<string>();
+      for (const step of interaction.steps ?? []) {
+        if (step.type === 'model_output') {
+          for (const block of step.content ?? []) {
+            if (block.type === 'text') {
+              for (const ann of block.annotations ?? []) {
+                if (ann.type === 'url_citation' && ann.url && !seen.has(ann.url)) {
+                  seen.add(ann.url);
+                  let fallbackTitle = ann.url;
+                  try {
+                    fallbackTitle = new URL(ann.url).hostname.replace(/^www\./, '');
+                  } catch {
+                    // keep raw url
+                  }
+                  sources.push({
+                    url: ann.url,
+                    title: (ann.title || fallbackTitle).slice(0, 180),
+                  });
+                }
+              }
+            }
+          }
+        }
+      }
+
+      res.json({
+        summaryMarkdown: String(interaction.output_text || 'No grounded summary returned.').slice(0, 15000),
+        sources: sources.slice(0, 16),
+        fetchedAt: new Date().toISOString(),
+      });
+    } catch (error) {
+      const { status, message } = formatAiError(error);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // 3c. Dynamic Old Law <-> New Law Cross-Reference Converter
+  app.post('/api/legal/cross-reference-lookup', async (req: Request, res: Response) => {
+    if (!requireApiKey(res)) return;
+    try {
+      const { query, pair } = req.body as {
+        query?: string;
+        pair?: string;
+      };
+
+      const cleanQuery = (query || '').trim();
+      if (!cleanQuery) {
+        res.status(400).json({ error: 'Please enter a section number or offence to map.' });
+        return;
+      }
+
+      const interaction = await ai.interactions.create({
+        model: GEMINI_MODEL,
+        system_instruction:
+          'You are an Indian criminal law reform expert comparing the legacy IPC 1860, CrPC 1973, and Indian Evidence Act 1872 against the Bharatiya Nyaya Sanhita (BNS) 2023, Bharatiya Nagarik Suraksha Sanhita (BNSS) 2023, and Bharatiya Sakshya Adhiniyam (BSA) 2023 effective 1 July 2024. Return accurate, concise mappings. If a section was repealed/dropped or is uncertain, state that transparently.',
+        input: `Map the Indian legal section or offence "${cleanQuery}" (filter hint: ${pair || 'Any of IPC/CrPC/IEA ↔ BNS/BNSS/BSA'}) and return 1 to 4 corresponding side-by-side comparison entries.`,
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              rows: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    pair: {
+                      type: 'string',
+                      enum: ['IPC ↔ BNS', 'CrPC ↔ BNSS', 'IEA ↔ BSA'],
+                    },
+                    offenceOrTopic: { type: 'string' },
+                    oldSection: { type: 'string' },
+                    newSection: { type: 'string' },
+                    keyChanges: { type: 'string' },
+                    punishmentOrProcedure: { type: 'string' },
+                  },
+                  required: [
+                    'pair',
+                    'offenceOrTopic',
+                    'oldSection',
+                    'newSection',
+                    'keyChanges',
+                    'punishmentOrProcedure',
+                  ],
+                },
+              },
+            },
+            required: ['rows'],
+          },
+        },
+      });
+
+      const parsed = safeJsonParse<{
+        rows: Array<{
+          pair: 'IPC ↔ BNS' | 'CrPC ↔ BNSS' | 'IEA ↔ BSA';
+          offenceOrTopic: string;
+          oldSection: string;
+          newSection: string;
+          keyChanges: string;
+          punishmentOrProcedure: string;
+        }>;
+      }>(interaction.output_text, { rows: [] });
+
+      res.json({
+        rows: (Array.isArray(parsed.rows) ? parsed.rows : []).slice(0, 6).map((r, i) => ({
+          id: `lookup-${Date.now()}-${i}`,
+          pair: (['IPC ↔ BNS', 'CrPC ↔ BNSS', 'IEA ↔ BSA'].includes(r.pair)
+            ? r.pair
+            : 'IPC ↔ BNS') as 'IPC ↔ BNS' | 'CrPC ↔ BNSS' | 'IEA ↔ BSA',
+          offenceOrTopic: String(r.offenceOrTopic || cleanQuery).slice(0, 180),
+          oldSection: String(r.oldSection || 'N/A').slice(0, 120),
+          newSection: String(r.newSection || 'N/A').slice(0, 120),
+          keyChanges: String(r.keyChanges || '').slice(0, 800),
+          punishmentOrProcedure: String(r.punishmentOrProcedure || '').slice(0, 500),
+          keywords: [],
+        })),
       });
     } catch (error) {
       const { status, message } = formatAiError(error);
