@@ -1,0 +1,330 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ------------------------------------------------------------------
+    // Global Primitive Helpers
+    // ------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(ownerId) {
+      return isSignedIn() && request.auth.uid == ownerId;
+    }
+
+    // ------------------------------------------------------------------
+    // Validation Blueprints (verbatim bounds from firebase-blueprint.json)
+    // ------------------------------------------------------------------
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'roleLabel', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'roleLabel', 'barCouncilId', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid.size() > 0 && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && data.displayName is string && data.displayName.size() > 0 && data.displayName.size() <= 120
+        && data.email is string && data.email.size() > 0 && data.email.size() <= 200
+        && data.email == request.auth.token.email
+        && data.roleLabel in ['Advocate', 'In-House Counsel', 'Law Student', 'Legal Researcher', 'Citizen']
+        && (!('barCouncilId' in data) || (data.barCouncilId is string && data.barCouncilId.size() <= 80))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChatSession(data) {
+      return data.keys().hasAll(['ownerId', 'title', 'practiceArea', 'status', 'messageCount', 'lastMessagePreview', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'practiceArea', 'status', 'messageCount', 'lastMessagePreview', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId.size() > 0 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.title is string && data.title.size() > 0 && data.title.size() <= 160
+        && data.practiceArea is string && data.practiceArea.size() > 0 && data.practiceArea.size() <= 80
+        && data.status in ['active', 'archived']
+        && data.messageCount is int && data.messageCount >= 0 && data.messageCount <= 5000
+        && data.lastMessagePreview is string && data.lastMessagePreview.size() <= 240
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChatMessage(data, sessionId) {
+      return data.keys().hasAll(['ownerId', 'sessionId', 'role', 'content', 'citations', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'sessionId', 'role', 'content', 'citations', 'createdAt'])
+        && data.ownerId is string && data.ownerId.size() > 0 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.sessionId is string && data.sessionId.size() > 0 && data.sessionId.size() <= 128 && data.sessionId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.sessionId == sessionId
+        && data.role in ['user', 'assistant']
+        && data.content is string && data.content.size() > 0 && data.content.size() <= 16000
+        && data.citations is list && data.citations.size() <= 12
+        && (data.citations.size() == 0 || (data.citations[0] is string && data.citations[0].size() <= 240))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidClauseItem(clause) {
+      return clause is map
+        && clause.keys().hasAll(['heading', 'severity', 'issue', 'recommendation', 'indianLawRef'])
+        && clause.keys().hasOnly(['heading', 'severity', 'issue', 'recommendation', 'indianLawRef'])
+        && clause.heading is string && clause.heading.size() <= 200
+        && clause.severity in ['Low', 'Moderate', 'High']
+        && clause.issue is string && clause.issue.size() <= 1200
+        && clause.recommendation is string && clause.recommendation.size() <= 1200
+        && clause.indianLawRef is string && clause.indianLawRef.size() <= 300;
+    }
+
+    function isValidAnalyzedDocument(data) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'fileName', 'docType', 'jurisdiction',
+          'summary', 'overallRisk', 'highRiskCount', 'flaggedClauses',
+          'sourceExcerpt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'title', 'fileName', 'docType', 'jurisdiction',
+          'summary', 'overallRisk', 'highRiskCount', 'flaggedClauses',
+          'sourceExcerpt', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() > 0 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.title is string && data.title.size() > 0 && data.title.size() <= 200
+        && data.fileName is string && data.fileName.size() > 0 && data.fileName.size() <= 200
+        && data.docType is string && data.docType.size() > 0 && data.docType.size() <= 100
+        && data.jurisdiction is string && data.jurisdiction.size() > 0 && data.jurisdiction.size() <= 100
+        && data.summary is string && data.summary.size() > 0 && data.summary.size() <= 4000
+        && data.overallRisk in ['Low', 'Moderate', 'High']
+        && data.highRiskCount is int && data.highRiskCount >= 0 && data.highRiskCount <= 100
+        && data.flaggedClauses is list && data.flaggedClauses.size() <= 20
+        && (data.flaggedClauses.size() == 0 || isValidClauseItem(data.flaggedClauses[0]))
+        && data.sourceExcerpt is string && data.sourceExcerpt.size() <= 4000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLegalDraft(data) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'templateType', 'jurisdiction',
+          'partiesSummary', 'content', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'title', 'templateType', 'jurisdiction',
+          'partiesSummary', 'content', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() > 0 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.title is string && data.title.size() > 0 && data.title.size() <= 200
+        && data.templateType is string && data.templateType.size() > 0 && data.templateType.size() <= 120
+        && data.jurisdiction is string && data.jurisdiction.size() > 0 && data.jurisdiction.size() <= 100
+        && data.partiesSummary is string && data.partiesSummary.size() <= 500
+        && data.content is string && data.content.size() > 0 && data.content.size() <= 24000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStatuteBookmark(data) {
+      return data.keys().hasAll([
+          'ownerId', 'codeId', 'citation', 'title', 'actName', 'category', 'summary', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'codeId', 'citation', 'title', 'actName', 'category', 'summary', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() > 0 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.codeId is string && data.codeId.size() > 0 && data.codeId.size() <= 128 && data.codeId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.citation is string && data.citation.size() > 0 && data.citation.size() <= 160
+        && data.title is string && data.title.size() > 0 && data.title.size() <= 240
+        && data.actName is string && data.actName.size() > 0 && data.actName.size() <= 180
+        && data.category is string && data.category.size() > 0 && data.category.size() <= 80
+        && data.summary is string && data.summary.size() > 0 && data.summary.size() <= 1200
+        && data.createdAt is timestamp;
+    }
+
+    function isValidActivityEvent(data) {
+      return data.keys().hasAll([
+          'ownerId', 'actionType', 'title', 'detail', 'riskLevel', 'targetModule', 'targetId', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'actionType', 'title', 'detail', 'riskLevel', 'targetModule', 'targetId', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() > 0 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.actionType in ['document', 'chat', 'draft', 'statute']
+        && data.title is string && data.title.size() > 0 && data.title.size() <= 200
+        && data.detail is string && data.detail.size() <= 280
+        && data.riskLevel in ['None', 'Low', 'Moderate', 'High']
+        && data.targetModule in ['dashboard', 'chat', 'analyzer', 'statutes', 'drafter']
+        && data.targetId is string && data.targetId.size() <= 128
+        && data.createdAt is timestamp;
+    }
+
+    // ------------------------------------------------------------------
+    // 1. User Profiles (PII isolated strictly to owning user)
+    // ------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'roleLabel', 'barCouncilId', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // ------------------------------------------------------------------
+    // 2. Chat Sessions & Messages (Master Gate relational sync)
+    // ------------------------------------------------------------------
+    match /chatSessions/{sessionId} {
+      allow get: if isValidId(sessionId) && isOwner(existing().ownerId);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(sessionId)
+        && isValidChatSession(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(sessionId)
+        && isOwner(existing().ownerId)
+        && isValidChatSession(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['messageCount', 'lastMessagePreview', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['title', 'practiceArea', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+        );
+      allow delete: if isVerifiedUser()
+        && isValidId(sessionId)
+        && isOwner(existing().ownerId);
+
+      match /messages/{messageId} {
+        allow get: if isValidId(sessionId)
+          && isValidId(messageId)
+          && isOwner(existing().ownerId)
+          && get(/databases/$(database)/documents/chatSessions/$(sessionId)).data.ownerId == request.auth.uid;
+        allow list: if isSignedIn()
+          && existing().ownerId == request.auth.uid
+          && get(/databases/$(database)/documents/chatSessions/$(sessionId)).data.ownerId == request.auth.uid;
+        allow create: if isVerifiedUser()
+          && isValidId(sessionId)
+          && isValidId(messageId)
+          && isValidChatMessage(incoming(), sessionId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/chatSessions/$(sessionId))
+          && get(/databases/$(database)/documents/chatSessions/$(sessionId)).data.ownerId == request.auth.uid;
+        allow update: if false;
+        allow delete: if isVerifiedUser()
+          && isValidId(sessionId)
+          && isValidId(messageId)
+          && isOwner(existing().ownerId)
+          && get(/databases/$(database)/documents/chatSessions/$(sessionId)).data.ownerId == request.auth.uid;
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // 3. Analyzed Legal Documents
+    // ------------------------------------------------------------------
+    match /documents/{docId} {
+      allow get: if isValidId(docId) && isOwner(existing().ownerId);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(docId)
+        && isValidAnalyzedDocument(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(docId)
+        && isOwner(existing().ownerId)
+        && isValidAnalyzedDocument(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'jurisdiction', 'updatedAt']);
+      allow delete: if isVerifiedUser()
+        && isValidId(docId)
+        && isOwner(existing().ownerId);
+    }
+
+    // ------------------------------------------------------------------
+    // 4. Legal Drafts
+    // ------------------------------------------------------------------
+    match /drafts/{draftId} {
+      allow get: if isValidId(draftId) && isOwner(existing().ownerId);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(draftId)
+        && isValidLegalDraft(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(draftId)
+        && isOwner(existing().ownerId)
+        && isValidLegalDraft(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'partiesSummary', 'updatedAt']);
+      allow delete: if isVerifiedUser()
+        && isValidId(draftId)
+        && isOwner(existing().ownerId);
+    }
+
+    // ------------------------------------------------------------------
+    // 5. Statute & Constitution Bookmarks
+    // ------------------------------------------------------------------
+    match /bookmarks/{bookmarkId} {
+      allow get: if isValidId(bookmarkId) && isOwner(existing().ownerId);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(bookmarkId)
+        && isValidStatuteBookmark(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isVerifiedUser()
+        && isValidId(bookmarkId)
+        && isOwner(existing().ownerId);
+    }
+
+    // ------------------------------------------------------------------
+    // 6. Recent Activity Log
+    // ------------------------------------------------------------------
+    match /activities/{activityId} {
+      allow get: if isValidId(activityId) && isOwner(existing().ownerId);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(activityId)
+        && isValidActivityEvent(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isVerifiedUser()
+        && isValidId(activityId)
+        && isOwner(existing().ownerId);
+    }
+  }
+}

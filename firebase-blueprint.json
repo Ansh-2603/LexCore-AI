@@ -1,0 +1,348 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private profile record for an authenticated LexCore AI user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "roleLabel": {
+          "type": "string",
+          "enum": ["Advocate", "In-House Counsel", "Law Student", "Legal Researcher", "Citizen"]
+        },
+        "barCouncilId": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "email", "roleLabel", "createdAt", "updatedAt"]
+    },
+    "ChatSession": {
+      "title": "ChatSession",
+      "description": "An Indian law consultation thread between a user and LexCore AI.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "practiceArea": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "archived"]
+        },
+        "messageCount": {
+          "type": "integer"
+        },
+        "lastMessagePreview": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "practiceArea", "status", "messageCount", "lastMessagePreview", "createdAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "A single message within a Legal AI Chat session.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sessionId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "assistant"]
+        },
+        "content": {
+          "type": "string",
+          "maxLength": 16000
+        },
+        "citations": {
+          "type": "array",
+          "description": "Bounded list of up to 12 Indian legal citations referenced in this reply."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "sessionId", "role", "content", "citations", "createdAt"]
+    },
+    "AnalyzedDocument": {
+      "title": "AnalyzedDocument",
+      "description": "Structured risk analysis summary of an uploaded or pasted legal document.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "fileName": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "docType": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "jurisdiction": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "overallRisk": {
+          "type": "string",
+          "enum": ["Low", "Moderate", "High"]
+        },
+        "highRiskCount": {
+          "type": "integer"
+        },
+        "flaggedClauses": {
+          "type": "array",
+          "description": "Bounded list of up to 20 flagged clause findings."
+        },
+        "sourceExcerpt": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "fileName",
+        "docType",
+        "jurisdiction",
+        "summary",
+        "overallRisk",
+        "highRiskCount",
+        "flaggedClauses",
+        "sourceExcerpt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LegalDraft": {
+      "title": "LegalDraft",
+      "description": "A drafted Indian legal notice, contract, affidavit, or policy document.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "templateType": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "jurisdiction": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "partiesSummary": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "content": {
+          "type": "string",
+          "maxLength": 24000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "templateType",
+        "jurisdiction",
+        "partiesSummary",
+        "content",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StatuteBookmark": {
+      "title": "StatuteBookmark",
+      "description": "Bookmarked Indian statute section or Constitutional Article.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "codeId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "citation": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "actName": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 1200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "codeId", "citation", "title", "actName", "category", "summary", "createdAt"]
+    },
+    "ActivityEvent": {
+      "title": "ActivityEvent",
+      "description": "Recent workspace activity entry shown on the Dashboard.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "actionType": {
+          "type": "string",
+          "enum": ["document", "chat", "draft", "statute"]
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "detail": {
+          "type": "string",
+          "maxLength": 280
+        },
+        "riskLevel": {
+          "type": "string",
+          "enum": ["None", "Low", "Moderate", "High"]
+        },
+        "targetModule": {
+          "type": "string",
+          "enum": ["dashboard", "chat", "analyzer", "statutes", "drafter"]
+        },
+        "targetId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "actionType", "title", "detail", "riskLevel", "targetModule", "targetId", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profiles isolated strictly to the owning authenticated user."
+    },
+    "/chatSessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/ChatSession" },
+      "description": "Legal AI Chat threads owned by a single user."
+    },
+    "/chatSessions/{sessionId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Messages belonging to a Legal AI Chat session, gated by parent ownership."
+    },
+    "/documents/{docId}": {
+      "schema": { "$ref": "#/entities/AnalyzedDocument" },
+      "description": "Analyzed legal documents and flagged risk clauses owned by a user."
+    },
+    "/drafts/{draftId}": {
+      "schema": { "$ref": "#/entities/LegalDraft" },
+      "description": "Generated Indian legal drafts saved by a user."
+    },
+    "/bookmarks/{bookmarkId}": {
+      "schema": { "$ref": "#/entities/StatuteBookmark" },
+      "description": "Saved Constitutional Articles and Indian statute sections."
+    },
+    "/activities/{activityId}": {
+      "schema": { "$ref": "#/entities/ActivityEvent" },
+      "description": "Recent user workspace activity shown in the Dashboard overview table."
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "LexCore AI",
+  "description": "Indian law intelligence workspace for legal research, contract risk analysis, statute exploration, and document drafting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
