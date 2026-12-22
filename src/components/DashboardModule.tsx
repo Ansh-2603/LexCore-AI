@@ -90,8 +90,10 @@ export function DashboardModule({
       case 'High':
         return 'text-red-700 font-semibold';
       case 'Moderate':
+      case 'Medium':
         return 'text-amber-700 font-semibold';
       case 'Low':
+      case 'Standard':
         return 'text-emerald-700 font-medium';
       default:
         return 'text-zinc-400';

@@ -164,18 +164,64 @@ export async function saveAnalyzedDocumentRecord(params: {
   summary: string;
   overallRisk: RiskLevel;
   highRiskCount: number;
+  mediumRiskCount?: number;
+  standardCount?: number;
+  mimeType?: string;
+  fileSizeBytes?: number;
+  effectiveDate?: string;
+  parties?: Array<{ name: string; role: string }>;
+  deadlines?: Array<{ label: string; dateOrWindow: string; significance: string }>;
+  missingProtections?: Array<{ clause: string; importance: string; suggestedFix: string }>;
   flaggedClauses: FlaggedClause[];
   sourceExcerpt: string;
 }): Promise<string> {
   const path = 'documents';
-  const safeClauses = params.flaggedClauses.slice(0, 20).map((c) => ({
-    heading: truncate(c.heading || 'Clause Observation', 200),
-    severity: (['Low', 'Moderate', 'High'].includes(c.severity) ? c.severity : 'Moderate') as RiskLevel,
-    issue: truncate(c.issue || '', 1200),
-    recommendation: truncate(c.recommendation || '', 1200),
-    indianLawRef: truncate(c.indianLawRef || 'Indian Contract Act, 1872', 300),
-  }));
+  const safeClauses = params.flaggedClauses.slice(0, 24).map((c) => {
+    const normalizedSeverity: RiskLevel =
+      c.severity === 'High'
+        ? 'High'
+        : c.severity === 'Medium' || c.severity === 'Moderate'
+          ? 'Medium'
+          : 'Standard';
+    return {
+      heading: truncate(c.heading || 'Clause Observation', 200),
+      severity: normalizedSeverity,
+      exactQuote: truncate(c.exactQuote || '', 1500),
+      issue: truncate(c.issue || '', 1500),
+      recommendation: truncate(c.recommendation || '', 1500),
+      redlineWording: truncate(c.redlineWording || '', 2000),
+      indianLawRef: truncate(c.indianLawRef || 'Indian Contract Act, 1872', 300),
+    };
+  });
+
   const computedHigh = safeClauses.filter((c) => c.severity === 'High').length;
+  const computedMedium = safeClauses.filter((c) => c.severity === 'Medium').length;
+  const computedStandard = safeClauses.filter((c) => c.severity === 'Standard').length;
+
+  const safeParties = (params.parties || []).slice(0, 15).map((p) => ({
+    name: truncate(p.name || 'Party', 200),
+    role: truncate(p.role || 'Signatory', 160),
+  }));
+
+  const safeDeadlines = (params.deadlines || []).slice(0, 15).map((d) => ({
+    label: truncate(d.label || 'Milestone', 180),
+    dateOrWindow: truncate(d.dateOrWindow || 'Refer to agreement', 160),
+    significance: truncate(d.significance || '', 400),
+  }));
+
+  const safeMissing = (params.missingProtections || []).slice(0, 15).map((m) => ({
+    clause: truncate(m.clause || 'Standard Protection', 180),
+    importance: truncate(m.importance || '', 500),
+    suggestedFix: truncate(m.suggestedFix || '', 700),
+  }));
+
+  const safeActivityRisk: 'None' | RiskLevel =
+    params.overallRisk === 'High'
+      ? 'High'
+      : params.overallRisk === 'Medium' || params.overallRisk === 'Moderate'
+        ? 'Moderate'
+        : 'Low';
+
   try {
     const ref = await addDoc(collection(db, path), {
       ownerId: sanitizeId(params.ownerId),
@@ -186,8 +232,16 @@ export async function saveAnalyzedDocumentRecord(params: {
       summary: truncate(params.summary, 4000) || 'Analysis complete.',
       overallRisk: params.overallRisk,
       highRiskCount: computedHigh,
+      mediumRiskCount: computedMedium,
+      standardCount: computedStandard,
+      mimeType: truncate(params.mimeType || 'text/plain', 120),
+      fileSizeBytes: Math.min(50000000, Math.max(0, Math.floor(params.fileSizeBytes || 0))),
+      effectiveDate: truncate(params.effectiveDate || 'Not specified', 160),
+      parties: safeParties,
+      deadlines: safeDeadlines,
+      missingProtections: safeMissing,
       flaggedClauses: safeClauses,
-      sourceExcerpt: truncate(params.sourceExcerpt, 4000),
+      sourceExcerpt: truncate(params.sourceExcerpt, 8000),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -195,8 +249,8 @@ export async function saveAnalyzedDocumentRecord(params: {
       ownerId: params.ownerId,
       actionType: 'document',
       title: truncate(params.title, 200),
-      detail: `${computedHigh} high-risk clause${computedHigh === 1 ? '' : 's'} flagged · ${params.docType}`,
-      riskLevel: params.overallRisk,
+      detail: `${computedHigh} high · ${computedMedium} medium · ${params.docType}`,
+      riskLevel: safeActivityRisk,
       targetModule: 'analyzer',
       targetId: ref.id,
     });

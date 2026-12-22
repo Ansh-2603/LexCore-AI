@@ -83,12 +83,40 @@ service cloud.firestore {
     function isValidClauseItem(clause) {
       return clause is map
         && clause.keys().hasAll(['heading', 'severity', 'issue', 'recommendation', 'indianLawRef'])
-        && clause.keys().hasOnly(['heading', 'severity', 'issue', 'recommendation', 'indianLawRef'])
+        && clause.keys().hasOnly(['heading', 'severity', 'exactQuote', 'issue', 'recommendation', 'redlineWording', 'indianLawRef'])
         && clause.heading is string && clause.heading.size() <= 200
-        && clause.severity in ['Low', 'Moderate', 'High']
-        && clause.issue is string && clause.issue.size() <= 1200
-        && clause.recommendation is string && clause.recommendation.size() <= 1200
+        && clause.severity in ['Low', 'Moderate', 'Medium', 'High', 'Standard']
+        && (!('exactQuote' in clause) || (clause.exactQuote is string && clause.exactQuote.size() <= 1500))
+        && clause.issue is string && clause.issue.size() <= 1500
+        && clause.recommendation is string && clause.recommendation.size() <= 1500
+        && (!('redlineWording' in clause) || (clause.redlineWording is string && clause.redlineWording.size() <= 2000))
         && clause.indianLawRef is string && clause.indianLawRef.size() <= 300;
+    }
+
+    function isValidPartyItem(item) {
+      return item is map
+        && item.keys().hasAll(['name', 'role'])
+        && item.keys().hasOnly(['name', 'role'])
+        && item.name is string && item.name.size() <= 200
+        && item.role is string && item.role.size() <= 160;
+    }
+
+    function isValidDeadlineItem(item) {
+      return item is map
+        && item.keys().hasAll(['label', 'dateOrWindow', 'significance'])
+        && item.keys().hasOnly(['label', 'dateOrWindow', 'significance'])
+        && item.label is string && item.label.size() <= 180
+        && item.dateOrWindow is string && item.dateOrWindow.size() <= 160
+        && item.significance is string && item.significance.size() <= 400;
+    }
+
+    function isValidMissingProtectionItem(item) {
+      return item is map
+        && item.keys().hasAll(['clause', 'importance', 'suggestedFix'])
+        && item.keys().hasOnly(['clause', 'importance', 'suggestedFix'])
+        && item.clause is string && item.clause.size() <= 180
+        && item.importance is string && item.importance.size() <= 500
+        && item.suggestedFix is string && item.suggestedFix.size() <= 700;
     }
 
     function isValidAnalyzedDocument(data) {
@@ -99,8 +127,10 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'ownerId', 'title', 'fileName', 'docType', 'jurisdiction',
-          'summary', 'overallRisk', 'highRiskCount', 'flaggedClauses',
-          'sourceExcerpt', 'createdAt', 'updatedAt'
+          'summary', 'overallRisk', 'highRiskCount', 'mediumRiskCount', 'standardCount',
+          'mimeType', 'fileSizeBytes', 'effectiveDate',
+          'parties', 'deadlines', 'missingProtections',
+          'flaggedClauses', 'sourceExcerpt', 'createdAt', 'updatedAt'
         ])
         && data.ownerId is string && data.ownerId.size() > 0 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
         && data.ownerId == request.auth.uid
@@ -109,11 +139,19 @@ service cloud.firestore {
         && data.docType is string && data.docType.size() > 0 && data.docType.size() <= 100
         && data.jurisdiction is string && data.jurisdiction.size() > 0 && data.jurisdiction.size() <= 100
         && data.summary is string && data.summary.size() > 0 && data.summary.size() <= 4000
-        && data.overallRisk in ['Low', 'Moderate', 'High']
+        && data.overallRisk in ['Low', 'Moderate', 'Medium', 'High', 'Standard']
         && data.highRiskCount is int && data.highRiskCount >= 0 && data.highRiskCount <= 100
-        && data.flaggedClauses is list && data.flaggedClauses.size() <= 20
+        && (!('mediumRiskCount' in data) || (data.mediumRiskCount is int && data.mediumRiskCount >= 0 && data.mediumRiskCount <= 100))
+        && (!('standardCount' in data) || (data.standardCount is int && data.standardCount >= 0 && data.standardCount <= 100))
+        && (!('mimeType' in data) || (data.mimeType is string && data.mimeType.size() <= 120))
+        && (!('fileSizeBytes' in data) || (data.fileSizeBytes is int && data.fileSizeBytes >= 0 && data.fileSizeBytes <= 50000000))
+        && (!('effectiveDate' in data) || (data.effectiveDate is string && data.effectiveDate.size() <= 160))
+        && (!('parties' in data) || (data.parties is list && data.parties.size() <= 15 && (data.parties.size() == 0 || isValidPartyItem(data.parties[0]))))
+        && (!('deadlines' in data) || (data.deadlines is list && data.deadlines.size() <= 15 && (data.deadlines.size() == 0 || isValidDeadlineItem(data.deadlines[0]))))
+        && (!('missingProtections' in data) || (data.missingProtections is list && data.missingProtections.size() <= 15 && (data.missingProtections.size() == 0 || isValidMissingProtectionItem(data.missingProtections[0]))))
+        && data.flaggedClauses is list && data.flaggedClauses.size() <= 24
         && (data.flaggedClauses.size() == 0 || isValidClauseItem(data.flaggedClauses[0]))
-        && data.sourceExcerpt is string && data.sourceExcerpt.size() <= 4000
+        && data.sourceExcerpt is string && data.sourceExcerpt.size() <= 8000
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }

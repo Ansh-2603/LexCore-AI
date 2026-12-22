@@ -5,6 +5,7 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
+import mammoth from 'mammoth';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -67,7 +68,7 @@ function safeJsonParse<T>(text: string | undefined, fallback: T): T {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '15mb' }));
+  app.use(express.json({ limit: '20mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true });
@@ -144,7 +145,7 @@ Guidelines:
     }
   });
 
-  // 2. Document Analyzer (Text or Multimodal PDF/Image)
+  // 2. Document Analyzer (Native Multimodal PDF / Scanned Images + DOCX via mammoth + Text)
   app.post('/api/legal/analyze', async (req: Request, res: Response) => {
     if (!requireApiKey(res)) return;
     try {
@@ -156,29 +157,78 @@ Guidelines:
         jurisdiction?: string;
       };
 
-      const hasText = typeof textContent === 'string' && textContent.trim().length > 0;
-      const hasFile =
-        typeof base64Data === 'string' &&
-        base64Data.length > 0 &&
-        typeof mimeType === 'string' &&
-        mimeType.length > 0;
+      const safeFileName = (fileName || 'Untitled Document').slice(0, 200);
+      const lowerName = safeFileName.toLowerCase();
+      const normalizedMime = (mimeType || '').toLowerCase();
+      const isDocx =
+        lowerName.endsWith('.docx') ||
+        normalizedMime ===
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+      const isPdf = lowerName.endsWith('.pdf') || normalizedMime === 'application/pdf';
+      const isImage = normalizedMime.startsWith('image/');
 
-      if (!hasText && !hasFile) {
-        res.status(400).json({ error: 'Please paste document text or upload a PDF/image/text file.' });
+      let resolvedText = typeof textContent === 'string' ? textContent.trim() : '';
+      let extractedPreviewText = '';
+
+      if (isDocx && typeof base64Data === 'string' && base64Data.length > 0) {
+        const buffer = Buffer.from(base64Data, 'base64');
+        const extracted = await mammoth.extractRawText({ buffer });
+        resolvedText = (extracted.value || '').trim();
+        extractedPreviewText = resolvedText.slice(0, 7800);
+        if (!resolvedText) {
+          res.status(400).json({
+            error:
+              'This DOCX file appears to be empty or image-only. Please export it as a PDF or upload clear scanned pages.',
+          });
+          return;
+        }
+      } else if (resolvedText.length > 0) {
+        extractedPreviewText = resolvedText.slice(0, 7800);
+      }
+
+      const useNativeBinary =
+        (isPdf || isImage) && typeof base64Data === 'string' && base64Data.length > 0;
+
+      if (!useNativeBinary && resolvedText.length === 0) {
+        res.status(400).json({
+          error: 'Please upload a PDF, scanned image, DOCX file, or paste document text.',
+        });
         return;
       }
 
-      const instructionPrompt = `Perform an Indian law risk review of this legal document (${fileName || 'Untitled Document'}). Jurisdiction preference: ${jurisdiction || 'India (General)'}.
+      const instructionPrompt = `Perform a comprehensive Indian legal review of the attached document ("${safeFileName}"). User jurisdiction hint: ${jurisdiction || 'India (General)'}.
 
-Analyze clauses rigorously under applicable Indian statutes (e.g., Indian Contract Act 1872 Sections 10/16/23/27/28/73/74, Arbitration & Conciliation Act 1996, Transfer of Property Act 1882, Indian Stamp Act 1899, Registration Act 1908, Specific Relief Act 1963, DPDP Act 2023, IT Act 2000, Shops & Establishments Acts, Labour Codes, Negotiable Instruments Act 1881, BNS 2023).
+Examine the entire document carefully (even if scanned or multi-column) and produce a strict structured JSON report covering ALL required legal sections:
+1. Document Classification & Governing Jurisdiction:
+   - title: Clear document title
+   - docType: Exact classification (e.g., "Commercial Lease Agreement", "Mutual NDA", "Legal Notice (Section 138 NI Act)", "Employment Agreement", "First Information Report (FIR)", "Vendor Services Contract")
+   - jurisdiction: Governing law, court/seat, or police station/state jurisdiction stated in the document (or note if missing)
+   - summary: Concise executive summary (3–5 sentences) in plain English highlighting key obligations and overall legal posture
+   - overallRisk: "High", "Medium", or "Standard"
+2. Key Parties, Effective Dates & Critical Deadlines:
+   - effectiveDate: Execution date, effective date, or filing/registration date (or "Not specified")
+   - parties: Up to 12 key parties with { name, role } (e.g., Lessor/Lessee, Employer/Employee, Notice Sender/Recipient, Complainant/Accused)
+   - deadlines: Up to 12 critical dates, notice windows, lock-in periods, statutory response periods (e.g., 15 days under S.138 NI Act, 30-day renewal window, payment terms), or limitation considerations with { label, dateOrWindow, significance }
+3. Risk Assessment Matrix (flaggedClauses):
+   - Return 4 to 14 key clauses categorized into EXACTLY one of: "High", "Medium", or "Standard"
+   - Include a balanced mix where warranted: High Risk (unenforceable restraints under S.27 ICA, unilateral arbitrator appointment barred under S.12(5) A&C Act, uncapped indemnity, harsh forfeiture, jurisdictional traps, criminal/FIR red flags), Medium Risk (ambiguous renewal, broad confidentiality, stamp duty/registration risk, asymmetric notice), and Standard (routine acceptable clauses confirmed compliant).
+   - For EVERY clause provide:
+     - heading: Clause title / number
+     - severity: "High" | "Medium" | "Standard"
+     - exactQuote: Verbatim quote copied directly from the document (up to 1200 chars; keep accurate)
+     - issue: Plain-English explanation of what this clause means and why it carries that risk rating
+     - recommendation: Practical negotiation or compliance action
+     - redlineWording: REQUIRED for every "High" risk clause — provide exact, balanced, ready-to-insert revised Indian legal wording. For Medium/Standard clauses, you may provide brief optional improved phrasing or an empty string.
+     - indianLawRef: Exact Indian statutory / Constitutional reference (e.g., "Section 27, Indian Contract Act, 1872", "Section 12(5), Arbitration & Conciliation Act, 1996", "Section 138, NI Act, 1881", "Section 17, Registration Act, 1908", "DPDP Act, 2023", "BNS / BNSS 2023"). Never fabricate case citations.
+4. Missing Standard Protections (missingProtections):
+   - Identify 2 to 8 standard Indian legal protections that are absent or inadequate (e.g., missing termination notice period, missing indemnity/liability cap, missing dispute resolution/arbitration seat clause, missing force majeure, missing stamp duty/registration notice, missing DPDP/data protection terms, missing severability/survival).
+   - Each item: { clause, importance, suggestedFix }`;
 
-Identify up to 12 concrete clause risks, omissions, one-sided indemnities, non-compete enforceability issues under Section 27, unilateral termination/jurisdiction traps, arbitration seat flaws, stamp duty/registration risks, or data privacy gaps. For each clause, give exact severity ("Low", "Moderate", or "High"), issue, actionable redline recommendation, and the Indian statutory/case reference. Return an executive summary and overallRisk ("Low", "Moderate", or "High").`;
-
-      const inputPayload = hasFile
+      const inputPayload = useNativeBinary
         ? [
             {
-              type: (mimeType!.startsWith('image/') ? 'image' : 'document') as 'image' | 'document',
-              mime_type: mimeType!,
+              type: (isImage ? 'image' : 'document') as 'image' | 'document',
+              mime_type: isPdf ? 'application/pdf' : mimeType || 'image/png',
               data: base64Data!,
             },
             {
@@ -186,12 +236,12 @@ Identify up to 12 concrete clause risks, omissions, one-sided indemnities, non-c
               text: instructionPrompt,
             },
           ]
-        : `${instructionPrompt}\n\nDocument text:\n${textContent!.trim().slice(0, 28000)}`;
+        : `${instructionPrompt}\n\nDOCUMENT TEXT:\n${resolvedText.slice(0, 36000)}`;
 
       const interaction = await ai.interactions.create({
         model: GEMINI_MODEL,
         system_instruction:
-          'You are a senior Indian corporate & litigation contract reviewer. Be precise, balanced, and grounded strictly in Indian statutes. Never fabricate case citations.',
+          'You are a senior Indian corporate, litigation, and regulatory counsel conducting an authoritative document review. Read uploaded PDFs and scanned images natively without relying on guesses. Quote clauses faithfully, write plain-English risk explanations, flag missing standard Indian protections, and draft exact revised redline wording for every High-Risk clause. Never fabricate reporter citations.',
         input: inputPayload,
         store: false,
         response_format: {
@@ -203,24 +253,81 @@ Identify up to 12 concrete clause risks, omissions, one-sided indemnities, non-c
               title: { type: 'string' },
               docType: { type: 'string' },
               jurisdiction: { type: 'string' },
+              effectiveDate: { type: 'string' },
               summary: { type: 'string' },
-              overallRisk: { type: 'string', enum: ['Low', 'Moderate', 'High'] },
+              overallRisk: { type: 'string', enum: ['High', 'Medium', 'Standard'] },
+              parties: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    name: { type: 'string' },
+                    role: { type: 'string' },
+                  },
+                  required: ['name', 'role'],
+                },
+              },
+              deadlines: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    label: { type: 'string' },
+                    dateOrWindow: { type: 'string' },
+                    significance: { type: 'string' },
+                  },
+                  required: ['label', 'dateOrWindow', 'significance'],
+                },
+              },
               flaggedClauses: {
                 type: 'array',
                 items: {
                   type: 'object',
                   properties: {
                     heading: { type: 'string' },
-                    severity: { type: 'string', enum: ['Low', 'Moderate', 'High'] },
+                    severity: { type: 'string', enum: ['High', 'Medium', 'Standard'] },
+                    exactQuote: { type: 'string' },
                     issue: { type: 'string' },
                     recommendation: { type: 'string' },
+                    redlineWording: { type: 'string' },
                     indianLawRef: { type: 'string' },
                   },
-                  required: ['heading', 'severity', 'issue', 'recommendation', 'indianLawRef'],
+                  required: [
+                    'heading',
+                    'severity',
+                    'exactQuote',
+                    'issue',
+                    'recommendation',
+                    'redlineWording',
+                    'indianLawRef',
+                  ],
+                },
+              },
+              missingProtections: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    clause: { type: 'string' },
+                    importance: { type: 'string' },
+                    suggestedFix: { type: 'string' },
+                  },
+                  required: ['clause', 'importance', 'suggestedFix'],
                 },
               },
             },
-            required: ['title', 'docType', 'jurisdiction', 'summary', 'overallRisk', 'flaggedClauses'],
+            required: [
+              'title',
+              'docType',
+              'jurisdiction',
+              'effectiveDate',
+              'summary',
+              'overallRisk',
+              'parties',
+              'deadlines',
+              'flaggedClauses',
+              'missingProtections',
+            ],
           },
         },
       });
@@ -229,50 +336,98 @@ Identify up to 12 concrete clause risks, omissions, one-sided indemnities, non-c
         title: string;
         docType: string;
         jurisdiction: string;
+        effectiveDate: string;
         summary: string;
-        overallRisk: 'Low' | 'Moderate' | 'High';
+        overallRisk: 'High' | 'Medium' | 'Standard';
+        parties: Array<{ name: string; role: string }>;
+        deadlines: Array<{ label: string; dateOrWindow: string; significance: string }>;
         flaggedClauses: Array<{
           heading: string;
-          severity: 'Low' | 'Moderate' | 'High';
+          severity: 'High' | 'Medium' | 'Standard';
+          exactQuote: string;
           issue: string;
           recommendation: string;
+          redlineWording: string;
           indianLawRef: string;
+        }>;
+        missingProtections: Array<{
+          clause: string;
+          importance: string;
+          suggestedFix: string;
         }>;
       } | null>(interaction.output_text, null);
 
       if (!parsed || !parsed.summary) {
-        res.status(502).json({ error: 'Received an unexpected analysis format. Please try again.' });
+        res.status(502).json({
+          error: 'Received an unexpected structured analysis format. Please try again.',
+        });
         return;
       }
 
       const safeClauses = (Array.isArray(parsed.flaggedClauses) ? parsed.flaggedClauses : [])
-        .slice(0, 20)
-        .map((c) => ({
-          heading: String(c.heading || 'Clause Observation').slice(0, 200),
-          severity: (['Low', 'Moderate', 'High'].includes(c.severity) ? c.severity : 'Moderate') as
-            | 'Low'
-            | 'Moderate'
-            | 'High',
-          issue: String(c.issue || '').slice(0, 1200),
-          recommendation: String(c.recommendation || '').slice(0, 1200),
-          indianLawRef: String(c.indianLawRef || 'Indian Contract Act, 1872').slice(0, 300),
-        }));
+        .slice(0, 24)
+        .map((c) => {
+          const sev = (['High', 'Medium', 'Standard'].includes(c.severity)
+            ? c.severity
+            : 'Medium') as 'High' | 'Medium' | 'Standard';
+          return {
+            heading: String(c.heading || 'Clause Observation').slice(0, 200),
+            severity: sev,
+            exactQuote: String(c.exactQuote || '').slice(0, 1500),
+            issue: String(c.issue || '').slice(0, 1500),
+            recommendation: String(c.recommendation || '').slice(0, 1500),
+            redlineWording: String(c.redlineWording || '').slice(0, 2000),
+            indianLawRef: String(c.indianLawRef || 'Indian Contract Act, 1872').slice(0, 300),
+          };
+        });
 
       const highRiskCount = safeClauses.filter((c) => c.severity === 'High').length;
-      const overallRisk = (['Low', 'Moderate', 'High'].includes(parsed.overallRisk)
+      const mediumRiskCount = safeClauses.filter((c) => c.severity === 'Medium').length;
+      const standardCount = safeClauses.filter((c) => c.severity === 'Standard').length;
+
+      const overallRisk: 'High' | 'Medium' | 'Standard' = ['High', 'Medium', 'Standard'].includes(
+        parsed.overallRisk
+      )
         ? parsed.overallRisk
         : highRiskCount > 0
           ? 'High'
-          : 'Moderate') as 'Low' | 'Moderate' | 'High';
+          : mediumRiskCount > 0
+            ? 'Medium'
+            : 'Standard';
 
       res.json({
-        title: String(parsed.title || fileName || 'Reviewed Agreement').slice(0, 200),
+        title: String(parsed.title || safeFileName).slice(0, 200),
         docType: String(parsed.docType || 'Legal Agreement').slice(0, 100),
         jurisdiction: String(parsed.jurisdiction || jurisdiction || 'India').slice(0, 100),
+        effectiveDate: String(parsed.effectiveDate || 'Not specified').slice(0, 160),
         summary: String(parsed.summary).slice(0, 4000),
         overallRisk,
         highRiskCount,
+        mediumRiskCount,
+        standardCount,
+        parties: (Array.isArray(parsed.parties) ? parsed.parties : []).slice(0, 15).map((p) => ({
+          name: String(p.name || 'Party').slice(0, 200),
+          role: String(p.role || 'Signatory').slice(0, 160),
+        })),
+        deadlines: (Array.isArray(parsed.deadlines) ? parsed.deadlines : [])
+          .slice(0, 15)
+          .map((d) => ({
+            label: String(d.label || 'Milestone').slice(0, 180),
+            dateOrWindow: String(d.dateOrWindow || 'Refer to agreement').slice(0, 160),
+            significance: String(d.significance || '').slice(0, 400),
+          })),
         flaggedClauses: safeClauses,
+        missingProtections: (Array.isArray(parsed.missingProtections)
+          ? parsed.missingProtections
+          : []
+        )
+          .slice(0, 15)
+          .map((m) => ({
+            clause: String(m.clause || 'Standard Protection').slice(0, 180),
+            importance: String(m.importance || '').slice(0, 500),
+            suggestedFix: String(m.suggestedFix || '').slice(0, 700),
+          })),
+        extractedPreviewText,
       });
     } catch (error) {
       const { status, message } = formatAiError(error);

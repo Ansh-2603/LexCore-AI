@@ -144,18 +144,47 @@
         },
         "overallRisk": {
           "type": "string",
-          "enum": ["Low", "Moderate", "High"]
+          "enum": ["Low", "Moderate", "Medium", "High", "Standard"]
         },
         "highRiskCount": {
           "type": "integer"
         },
+        "mediumRiskCount": {
+          "type": "integer"
+        },
+        "standardCount": {
+          "type": "integer"
+        },
+        "mimeType": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "fileSizeBytes": {
+          "type": "integer"
+        },
+        "effectiveDate": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "parties": {
+          "type": "array",
+          "description": "Bounded list of up to 15 key parties extracted from the document."
+        },
+        "deadlines": {
+          "type": "array",
+          "description": "Bounded list of up to 15 critical dates and statutory deadlines."
+        },
+        "missingProtections": {
+          "type": "array",
+          "description": "Bounded list of up to 15 missing standard legal protections."
+        },
         "flaggedClauses": {
           "type": "array",
-          "description": "Bounded list of up to 20 flagged clause findings."
+          "description": "Bounded list of up to 24 Risk Assessment Matrix clause findings."
         },
         "sourceExcerpt": {
           "type": "string",
-          "maxLength": 4000
+          "maxLength": 8000
         },
         "createdAt": {
           "type": "string",

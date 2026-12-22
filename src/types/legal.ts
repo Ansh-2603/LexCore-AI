@@ -2,7 +2,7 @@ import { Timestamp } from 'firebase/firestore';
 
 export type ModuleId = 'dashboard' | 'chat' | 'analyzer' | 'statutes' | 'drafter';
 
-export type RiskLevel = 'Low' | 'Moderate' | 'High';
+export type RiskLevel = 'Low' | 'Moderate' | 'Medium' | 'High' | 'Standard';
 
 export interface UserProfile {
   uid: string;
@@ -36,11 +36,30 @@ export interface ChatMessage {
   createdAt?: Timestamp | null;
 }
 
+export interface DocumentParty {
+  name: string;
+  role: string;
+}
+
+export interface CriticalDeadline {
+  label: string;
+  dateOrWindow: string;
+  significance: string;
+}
+
+export interface MissingProtection {
+  clause: string;
+  importance: string;
+  suggestedFix: string;
+}
+
 export interface FlaggedClause {
   heading: string;
   severity: RiskLevel;
+  exactQuote?: string;
   issue: string;
   recommendation: string;
+  redlineWording?: string;
   indianLawRef: string;
 }
 
@@ -54,6 +73,14 @@ export interface AnalyzedDocument {
   summary: string;
   overallRisk: RiskLevel;
   highRiskCount: number;
+  mediumRiskCount?: number;
+  standardCount?: number;
+  mimeType?: string;
+  fileSizeBytes?: number;
+  effectiveDate?: string;
+  parties?: DocumentParty[];
+  deadlines?: CriticalDeadline[];
+  missingProtections?: MissingProtection[];
   flaggedClauses: FlaggedClause[];
   sourceExcerpt: string;
   createdAt?: Timestamp | null;

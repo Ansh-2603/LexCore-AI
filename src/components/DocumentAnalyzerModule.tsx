@@ -1,25 +1,47 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
+  CalendarClock,
+  Check,
   CheckCircle2,
+  Copy,
+  Download,
   FileText,
+  History,
   Loader2,
+  ShieldAlert,
   Trash2,
   Upload,
+  Users,
 } from 'lucide-react';
 import {
   deleteAnalyzedDocumentRecord,
   formatTimestamp,
   saveAnalyzedDocumentRecord,
 } from '../lib/workspaceData';
-import { AnalyzedDocument, FlaggedClause, RiskLevel } from '../types/legal';
+import { exportAnalysisPdf } from '../lib/exportAnalysisPdf';
+import {
+  AnalyzedDocument,
+  CriticalDeadline,
+  DocumentParty,
+  FlaggedClause,
+  MissingProtection,
+  RiskLevel,
+} from '../types/legal';
 
 interface DocumentAnalyzerModuleProps {
   uid: string;
   emailVerified: boolean;
   documents: AnalyzedDocument[];
   initialDocId?: string;
+}
+
+interface SessionPreviewAsset {
+  url: string;
+  mimeType: string;
+  fileName: string;
+  extractedText?: string;
 }
 
 const JURISDICTIONS = [
@@ -33,11 +55,41 @@ const JURISDICTIONS = [
   'West Bengal (Kolkata)',
 ];
 
-const SAMPLE_CLAUSE_TEXT = `EMPLOYMENT & CONSULTANCY AGREEMENT (EXCERPT)
-1. Non-Compete & Exclusivity: The Employee agrees that during the term of employment and for a period of 36 (thirty-six) months following termination for any reason, the Employee shall not join, advise, or establish any competing business anywhere in India or Southeast Asia.
-2. Indemnity & Liability: The Employee shall indemnify the Company without any financial cap against all direct, indirect, consequential, or reputational losses arising from any act or omission.
-3. Dispute Resolution: Any dispute shall be referred to a sole arbitrator appointed unilaterally by the Managing Director of the Company. The seat of arbitration shall be London, UK, though the governing law is Indian law.
-4. Termination: The Company may terminate this Agreement immediately without notice or severance pay, while the Employee must serve 120 days' notice or forfeit 4 months' accrued salary.`;
+const SAMPLE_DOCUMENT_TEXT = `COMMERCIAL LEAVE & LICENSE AGREEMENT (EXCERPT)
+Date of Execution: 15 January 2027
+Licensor: Mehta Commercial Properties LLP, Mumbai
+Licensee: Verdant Software Pvt. Ltd., Bengaluru
+
+Clause 2. Tenure & Security Deposit
+The license shall run for 36 months commencing 01 February 2027. The Licensee shall pay an interest-free refundable security deposit of INR 24,00,000/- upon signing.
+
+Clause 4. License Fee & Escalation
+Monthly license fee is INR 4,00,000/- payable on or before the 5th day of each calendar month, escalating by 12% annually. Late payments attract penalty interest at 36% per annum compounded monthly.
+
+Clause 7. Termination & Lock-In
+The Licensor may terminate this Agreement at any time upon 7 days' written notice without assigning cause. The Licensee cannot terminate during the first 30 months and forfeits 100% of the Security Deposit upon early exit.
+
+Clause 9. Indemnity
+The Licensee shall fully indemnify and hold harmless the Licensor without any monetary cap against all direct, indirect, consequential, special, or third-party claims whatsoever.
+
+Clause 11. Post-Term Non-Compete
+For 24 months after expiration, the Licensee and its founders shall not lease or operate any software office within a 15 km radius of Lower Parel, Mumbai.
+
+Clause 14. Dispute Resolution
+Any dispute shall be resolved by a sole arbitrator appointed exclusively by the Managing Partner of the Licensor. Courts at Jaipur, Rajasthan shall have exclusive jurisdiction despite the property being located in Mumbai.`;
+
+function normalizeRisk(sev: string): 'High' | 'Medium' | 'Standard' {
+  if (sev === 'High') return 'High';
+  if (sev === 'Medium' || sev === 'Moderate') return 'Medium';
+  return 'Standard';
+}
+
+function formatBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 export function DocumentAnalyzerModule({
   uid,
@@ -46,20 +98,34 @@ export function DocumentAnalyzerModule({
   initialDocId,
 }: DocumentAnalyzerModuleProps) {
   const [selectedDocId, setSelectedDocId] = useState<string>(initialDocId || documents[0]?.id || '');
+  const [viewMode, setViewMode] = useState<'new' | 'detail'>(
+    initialDocId || documents.length > 0 ? 'detail' : 'new'
+  );
+  const [historyOpen, setHistoryOpen] = useState(false);
+
+  // Upload state
   const [jurisdiction, setJurisdiction] = useState('India (General)');
   const [textContent, setTextContent] = useState('');
+  const [dragActive, setDragActive] = useState(false);
   const [uploadedFile, setUploadedFile] = useState<{
     name: string;
     mimeType: string;
     base64Data: string;
-    sizeKb: number;
+    sizeBytes: number;
+    previewUrl: string;
   } | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [error, setError] = useState('');
-  const [viewMode, setViewMode] = useState<'new' | 'detail'>(
-    initialDocId || documents.length > 0 ? 'detail' : 'new'
-  );
+
+  // Split-screen interactive analysis state
+  const [clauseFilter, setClauseFilter] = useState<'All' | 'High' | 'Medium' | 'Standard'>('All');
+  const [reportTab, setReportTab] = useState<'all' | 'matrix' | 'missing' | 'redlines'>('all');
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [previewCache, setPreviewCache] = useState<Record<string, SessionPreviewAsset>>({});
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const reattachInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (initialDocId && documents.some((d) => d.id === initialDocId)) {
@@ -71,50 +137,112 @@ export function DocumentAnalyzerModule({
   }, [initialDocId, documents, selectedDocId]);
 
   const activeDoc = documents.find((d) => d.id === selectedDocId) || null;
+  const activePreview = activeDoc ? previewCache[activeDoc.id] : undefined;
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const matrixCounts = useMemo(() => {
+    const clauses = activeDoc?.flaggedClauses || [];
+    return {
+      high: clauses.filter((c) => normalizeRisk(c.severity) === 'High').length,
+      medium: clauses.filter((c) => normalizeRisk(c.severity) === 'Medium').length,
+      standard: clauses.filter((c) => normalizeRisk(c.severity) === 'Standard').length,
+    };
+  }, [activeDoc]);
+
+  const sortedFilteredClauses = useMemo(() => {
+    const clauses = [...(activeDoc?.flaggedClauses || [])];
+    const order = { High: 0, Medium: 1, Standard: 2 };
+    clauses.sort((a, b) => order[normalizeRisk(a.severity)] - order[normalizeRisk(b.severity)]);
+    if (clauseFilter === 'All') return clauses;
+    return clauses.filter((c) => normalizeRisk(c.severity) === clauseFilter);
+  }, [activeDoc, clauseFilter]);
+
+  const highRiskClauses = useMemo(
+    () =>
+      (activeDoc?.flaggedClauses || []).filter(
+        (c) => normalizeRisk(c.severity) === 'High' && (c.redlineWording || c.recommendation)
+      ),
+    [activeDoc]
+  );
+
+  const processSelectedFile = (file: File) => {
     setError('');
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    if (file.size > 8 * 1024 * 1024) {
-      setError('Please upload a file smaller than 8 MB.');
+    if (file.size > 12 * 1024 * 1024) {
+      setError('Please upload a file smaller than 12 MB.');
       return;
     }
 
-    const isTextLike =
-      file.type.startsWith('text/') ||
-      file.name.endsWith('.txt') ||
-      file.name.endsWith('.md');
+    const lower = file.name.toLowerCase();
+    const isTxt = file.type.startsWith('text/') || lower.endsWith('.txt') || lower.endsWith('.md');
+    const isDocx =
+      lower.endsWith('.docx') ||
+      file.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    const isPdf = lower.endsWith('.pdf') || file.type === 'application/pdf';
+    const isImage = file.type.startsWith('image/');
 
-    if (isTextLike) {
+    if (!isTxt && !isDocx && !isPdf && !isImage) {
+      setError('Supported formats: PDF, scanned images (PNG, JPG, WEBP), DOCX, TXT, or Markdown.');
+      return;
+    }
+
+    if (isTxt) {
       const reader = new FileReader();
       reader.onload = () => {
         const result = typeof reader.result === 'string' ? reader.result : '';
-        setTextContent(result.slice(0, 28000));
+        setTextContent(result.slice(0, 36000));
         setUploadedFile({
           name: file.name,
           mimeType: 'text/plain',
           base64Data: '',
-          sizeKb: Math.max(1, Math.round(file.size / 1024)),
+          sizeBytes: file.size,
+          previewUrl: '',
         });
       };
       reader.readAsText(file);
       return;
     }
 
+    const blobUrl = isPdf || isImage ? URL.createObjectURL(file) : '';
     const reader = new FileReader();
     reader.onload = () => {
       const dataUrl = typeof reader.result === 'string' ? reader.result : '';
       const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
       setUploadedFile({
         name: file.name,
-        mimeType: file.type || 'application/pdf',
+        mimeType:
+          file.type ||
+          (isPdf
+            ? 'application/pdf'
+            : isDocx
+              ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+              : 'application/octet-stream'),
         base64Data: base64,
-        sizeKb: Math.max(1, Math.round(file.size / 1024)),
+        sizeBytes: file.size,
+        previewUrl: blobUrl,
       });
     };
     reader.readAsDataURL(file);
+  };
+
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    setDragActive(false);
+    const file = e.dataTransfer.files?.[0];
+    if (file) processSelectedFile(file);
+  };
+
+  const handleReattachPreview = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !activeDoc) return;
+    const url = URL.createObjectURL(file);
+    setPreviewCache((prev) => ({
+      ...prev,
+      [activeDoc.id]: {
+        url,
+        mimeType: file.type || (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'image/png'),
+        fileName: file.name,
+      },
+    }));
+    if (reattachInputRef.current) reattachInputRef.current.value = '';
   };
 
   const handleAnalyze = async (e: React.FormEvent) => {
@@ -124,23 +252,25 @@ export function DocumentAnalyzerModule({
       setError('Please verify your email address before saving analyzed documents.');
       return;
     }
+
     const hasText = textContent.trim().length >= 30;
     const hasBinary = Boolean(uploadedFile?.base64Data);
     if (!hasText && !hasBinary) {
-      setError('Upload a PDF/image/text document or paste at least a short clause excerpt to analyze.');
+      setError('Upload a PDF, scanned image, or DOCX file, or paste at least a short clause excerpt.');
       return;
     }
 
     setAnalyzing(true);
     try {
+      const pendingFile = uploadedFile;
       const res = await fetch('/api/legal/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          fileName: uploadedFile?.name || 'Pasted Agreement Excerpt',
+          fileName: pendingFile?.name || 'Pasted Legal Document.txt',
           textContent: hasBinary ? undefined : textContent,
-          base64Data: hasBinary ? uploadedFile?.base64Data : undefined,
-          mimeType: hasBinary ? uploadedFile?.mimeType : undefined,
+          base64Data: hasBinary ? pendingFile?.base64Data : undefined,
+          mimeType: hasBinary ? pendingFile?.mimeType : undefined,
           jurisdiction,
         }),
       });
@@ -149,10 +279,17 @@ export function DocumentAnalyzerModule({
         title?: string;
         docType?: string;
         jurisdiction?: string;
+        effectiveDate?: string;
         summary?: string;
         overallRisk?: RiskLevel;
         highRiskCount?: number;
+        mediumRiskCount?: number;
+        standardCount?: number;
+        parties?: DocumentParty[];
+        deadlines?: CriticalDeadline[];
         flaggedClauses?: FlaggedClause[];
+        missingProtections?: MissingProtection[];
+        extractedPreviewText?: string;
         error?: string;
       };
 
@@ -160,23 +297,54 @@ export function DocumentAnalyzerModule({
         throw new Error(data.error || 'Document analysis failed.');
       }
 
+      const excerptText = data.extractedPreviewText || textContent.slice(0, 7800) || '';
       const savedId = await saveAnalyzedDocumentRecord({
         ownerId: uid,
-        title: data.title || uploadedFile?.name || 'Reviewed Agreement',
-        fileName: uploadedFile?.name || 'pasted-document.txt',
+        title: data.title || pendingFile?.name || 'Reviewed Agreement',
+        fileName: pendingFile?.name || 'pasted-document.txt',
         docType: data.docType || 'Legal Agreement',
         jurisdiction: data.jurisdiction || jurisdiction,
+        effectiveDate: data.effectiveDate || 'Not specified',
         summary: data.summary || '',
-        overallRisk: data.overallRisk || 'Moderate',
+        overallRisk: data.overallRisk || 'Medium',
         highRiskCount: data.highRiskCount || 0,
+        mediumRiskCount: data.mediumRiskCount || 0,
+        standardCount: data.standardCount || 0,
+        mimeType: pendingFile?.mimeType || 'text/plain',
+        fileSizeBytes: pendingFile?.sizeBytes || new Blob([textContent]).size,
+        parties: data.parties || [],
+        deadlines: data.deadlines || [],
+        missingProtections: data.missingProtections || [],
         flaggedClauses: data.flaggedClauses || [],
-        sourceExcerpt: hasBinary
-          ? `Uploaded file: ${uploadedFile?.name} (${uploadedFile?.sizeKb} KB)`
-          : textContent.slice(0, 3800),
+        sourceExcerpt: excerptText,
       });
+
+      if (pendingFile?.previewUrl) {
+        setPreviewCache((prev) => ({
+          ...prev,
+          [savedId]: {
+            url: pendingFile.previewUrl,
+            mimeType: pendingFile.mimeType,
+            fileName: pendingFile.name,
+            extractedText: excerptText,
+          },
+        }));
+      } else if (excerptText) {
+        setPreviewCache((prev) => ({
+          ...prev,
+          [savedId]: {
+            url: '',
+            mimeType: pendingFile?.mimeType || 'text/plain',
+            fileName: pendingFile?.name || 'pasted-document.txt',
+            extractedText: excerptText,
+          },
+        }));
+      }
 
       setSelectedDocId(savedId);
       setViewMode('detail');
+      setClauseFilter('All');
+      setReportTab('all');
       setTextContent('');
       setUploadedFile(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
@@ -188,8 +356,10 @@ export function DocumentAnalyzerModule({
   };
 
   const handleDelete = async (docId: string) => {
+    setError('');
     try {
       await deleteAnalyzedDocumentRecord(docId);
+      setConfirmDeleteId(null);
       if (selectedDocId === docId) {
         const rest = documents.filter((d) => d.id !== docId);
         setSelectedDocId(rest[0]?.id || '');
@@ -200,307 +370,786 @@ export function DocumentAnalyzerModule({
     }
   };
 
-  const severityLabelStyle = (severity: RiskLevel) => {
-    if (severity === 'High') return 'text-red-700 font-semibold';
-    if (severity === 'Moderate') return 'text-amber-700 font-semibold';
-    return 'text-emerald-700 font-medium';
+  const handleCopy = async (id: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      setTimeout(() => setCopiedId((curr) => (curr === id ? null : curr)), 1800);
+    } catch {
+      setError('Unable to copy automatically. Select the text and copy manually.');
+    }
+  };
+
+  const riskStyles = (sev: string) => {
+    const norm = normalizeRisk(sev);
+    if (norm === 'High') {
+      return {
+        label: 'High Risk',
+        text: 'text-red-700',
+        headerBg: 'bg-red-50/70',
+        border: 'border-red-200',
+      };
+    }
+    if (norm === 'Medium') {
+      return {
+        label: 'Medium Risk',
+        text: 'text-amber-800',
+        headerBg: 'bg-amber-50/70',
+        border: 'border-amber-200',
+      };
+    }
+    return {
+      label: 'Standard',
+      text: 'text-emerald-800',
+      headerBg: 'bg-emerald-50/60',
+      border: 'border-emerald-200',
+    };
+  };
+
+  const renderLeftPreview = () => {
+    if (!activeDoc) return null;
+    const isPdfPreview =
+      activePreview?.url &&
+      (activePreview.mimeType === 'application/pdf' ||
+        activePreview.fileName.toLowerCase().endsWith('.pdf'));
+    const isImagePreview = activePreview?.url && activePreview.mimeType.startsWith('image/');
+    const textPreview = activePreview?.extractedText || activeDoc.sourceExcerpt;
+
+    return (
+      <div className="bg-white border border-zinc-200 rounded-xl flex flex-col overflow-hidden h-[calc(100vh-225px)] min-h-[540px] lg:sticky lg:top-4">
+        <div className="px-4 py-3 border-b border-zinc-200 bg-zinc-50/70 flex items-center justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <FileText className="w-4 h-4 text-slate-600 shrink-0" />
+            <div className="min-w-0">
+              <p className="text-xs font-semibold text-slate-900 truncate">{activeDoc.fileName}</p>
+              <p className="text-[11px] text-zinc-500 font-mono truncate">
+                {activeDoc.docType}
+                {activeDoc.fileSizeBytes ? ` · ${formatBytes(activeDoc.fileSizeBytes)}` : ''}
+              </p>
+            </div>
+          </div>
+
+          {!isPdfPreview && !isImagePreview && (
+            <>
+              <input
+                ref={reattachInputRef}
+                type="file"
+                accept=".pdf,image/png,image/jpeg,image/webp"
+                onChange={handleReattachPreview}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => reattachInputRef.current?.click()}
+                className="text-[11px] font-medium text-slate-700 hover:text-amber-700 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Attach visual preview
+              </button>
+            </>
+          )}
+        </div>
+
+        <div className="flex-1 bg-zinc-100/70 overflow-auto">
+          {isPdfPreview ? (
+            <iframe
+              src={activePreview.url}
+              title={`Preview of ${activeDoc.fileName}`}
+              className="w-full h-full border-0 bg-white"
+            />
+          ) : isImagePreview ? (
+            <div className="p-4 flex items-start justify-center min-h-full">
+              <img
+                src={activePreview.url}
+                alt={`Scanned document preview of ${activeDoc.fileName}`}
+                className="max-w-full rounded-lg border border-zinc-200 bg-white"
+              />
+            </div>
+          ) : textPreview ? (
+            <div className="p-6 bg-white min-h-full">
+              <p className="text-[11px] font-medium text-zinc-500 mb-3">
+                Extracted document text preview
+              </p>
+              <pre className="text-xs font-mono text-slate-800 whitespace-pre-wrap leading-relaxed">
+                {textPreview}
+              </pre>
+            </div>
+          ) : (
+            <div className="h-full flex flex-col items-center justify-center p-8 text-center">
+              <FileText className="w-8 h-8 text-zinc-400 mb-3" />
+              <p className="text-sm font-medium text-slate-800">
+                Source preview unavailable across sessions
+              </p>
+              <p className="mt-1 text-xs text-zinc-500 max-w-xs">
+                For privacy and database efficiency, original PDFs and images are not persisted in
+                Firestore. Re-attach the file locally to inspect it side-by-side.
+              </p>
+            </div>
+          )}
+        </div>
+      </div>
+    );
   };
 
   return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-zinc-200">
+    <div className="space-y-5">
+      {/* Header Toolbar */}
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pb-4 border-b border-zinc-200">
         <div>
           <h1 className="font-display text-2xl font-semibold text-slate-900">Document Analyzer</h1>
           <p className="text-xs text-zinc-500 mt-0.5">
-            Identify unenforceable restraints, indemnity gaps, and arbitration defects under Indian
-            law.
+            Native multimodal review for PDFs, scanned images, and DOCX agreements under Indian law.
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            setViewMode('new');
-            setError('');
-          }}
-          className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-        >
-          <Upload className="w-3.5 h-3.5 text-amber-400" />
-          <span>New analysis</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {documents.length > 0 && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setHistoryOpen((prev) => !prev)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-zinc-300 bg-white text-slate-800 hover:bg-zinc-50 cursor-pointer whitespace-nowrap"
+              >
+                <History className="w-3.5 h-3.5 text-zinc-600" />
+                <span>History ({documents.length})</span>
+              </button>
+
+              {historyOpen && (
+                <div className="absolute right-0 mt-2 w-80 bg-white border border-zinc-200 rounded-xl shadow-lg z-30 overflow-hidden">
+                  <div className="px-3.5 py-2.5 border-b border-zinc-100 text-xs font-semibold text-slate-900">
+                    Saved document reviews
+                  </div>
+                  <div className="max-h-72 overflow-y-auto divide-y divide-zinc-100">
+                    {documents.map((d) => {
+                      const s = riskStyles(d.overallRisk);
+                      return (
+                        <button
+                          key={d.id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedDocId(d.id);
+                            setViewMode('detail');
+                            setClauseFilter('All');
+                            setReportTab('all');
+                            setHistoryOpen(false);
+                          }}
+                          className={`w-full text-left px-3.5 py-2.5 hover:bg-zinc-50 cursor-pointer ${
+                            selectedDocId === d.id && viewMode === 'detail' ? 'bg-slate-50' : ''
+                          }`}
+                        >
+                          <p className="text-xs font-medium text-slate-900 truncate">{d.title}</p>
+                          <p className="text-[11px] text-zinc-500 mt-0.5 truncate">
+                            <span className={`font-medium ${s.text}`}>{s.label}</span>
+                            {' · '}
+                            {d.docType}
+                            {' · '}
+                            {formatTimestamp(d.createdAt)}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {viewMode === 'detail' && activeDoc && (
+            <>
+              <button
+                type="button"
+                onClick={() => exportAnalysisPdf(activeDoc)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-zinc-300 bg-white text-slate-900 hover:bg-zinc-50 cursor-pointer whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5 text-amber-700" />
+                <span>Export PDF</span>
+              </button>
+
+              {confirmDeleteId === activeDoc.id ? (
+                <div className="inline-flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleDelete(activeDoc.id)}
+                    className="px-2.5 py-2 text-xs font-medium rounded-lg bg-red-700 text-white hover:bg-red-800 cursor-pointer whitespace-nowrap"
+                  >
+                    Confirm delete
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteId(null)}
+                    className="px-2.5 py-2 text-xs font-medium rounded-lg border border-zinc-300 bg-white text-zinc-700 cursor-pointer whitespace-nowrap"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteId(activeDoc.id)}
+                  aria-label="Delete document review"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-2 text-xs font-medium rounded-lg border border-zinc-300 bg-white text-zinc-600 hover:text-red-700 hover:border-red-200 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              setViewMode('new');
+              setHistoryOpen(false);
+              setError('');
+            }}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <Upload className="w-3.5 h-3.5 text-amber-400" />
+            <span>Upload document</span>
+          </button>
+        </div>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Saved Documents Sidebar */}
-        <aside className="lg:col-span-4 bg-white border border-zinc-200 rounded-xl overflow-hidden">
-          <div className="px-4 py-3 border-b border-zinc-200 flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-900">Analyzed documents</span>
-            <span className="text-[11px] font-mono text-zinc-500 tabular-nums">
-              {documents.length}
-            </span>
-          </div>
+      {error && (
+        <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
+          <span>{error}</span>
+        </div>
+      )}
 
-          {documents.length === 0 ? (
-            <div className="p-5 text-xs text-zinc-500 leading-relaxed">
-              No contracts analyzed yet. Upload a PDF, scan image, or paste agreement text to run a
-              clause-level risk review.
+      {/* Upload Mode */}
+      {viewMode === 'new' || !activeDoc ? (
+        <div className="space-y-6">
+          <form
+            onSubmit={handleAnalyze}
+            className="bg-white border border-zinc-200 rounded-xl p-6 space-y-5 max-w-4xl"
+          >
+            <div>
+              <h2 className="font-display text-lg font-semibold text-slate-900">
+                Upload contract, notice, or FIR
+              </h2>
+              <p className="text-xs text-zinc-500 mt-0.5">
+                PDFs and scanned images are read directly via multimodal AI without external OCR.
+                DOCX files are extracted cleanly on the server.
+              </p>
             </div>
-          ) : (
-            <div className="divide-y divide-zinc-100 max-h-[540px] overflow-y-auto">
-              {documents.map((docItem) => {
-                const active = viewMode === 'detail' && docItem.id === selectedDocId;
-                return (
-                  <div
-                    key={docItem.id}
-                    className={`group px-4 py-3.5 transition-colors ${
-                      active ? 'bg-slate-50' : 'hover:bg-zinc-50'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-2">
+
+            {/* Drag & Drop Zone */}
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragActive(true);
+              }}
+              onDragLeave={() => setDragActive(false)}
+              onDrop={handleDrop}
+              onClick={() => fileInputRef.current?.click()}
+              className={`border border-dashed rounded-xl px-6 py-9 text-center transition-colors cursor-pointer ${
+                dragActive
+                  ? 'border-amber-600 bg-amber-50/40'
+                  : 'border-zinc-300 bg-zinc-50/60 hover:bg-zinc-50'
+              }`}
+            >
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".pdf,.docx,.txt,.md,image/png,image/jpeg,image/webp"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) processSelectedFile(file);
+                }}
+                className="hidden"
+              />
+              <Upload className="w-6 h-6 text-slate-600 mx-auto mb-2.5" />
+              <p className="text-sm font-medium text-slate-900">
+                Drop a legal document here, or click to browse
+              </p>
+              <p className="mt-1 text-xs text-zinc-500">
+                PDF · Scanned PNG / JPG / WEBP · DOCX · TXT (max 12 MB)
+              </p>
+            </div>
+
+            {uploadedFile && (
+              <div className="flex items-center justify-between rounded-lg border border-zinc-200 bg-zinc-50 px-4 py-2.5 text-xs">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <FileText className="w-4 h-4 text-amber-700 shrink-0" />
+                  <span className="font-medium text-slate-900 truncate">{uploadedFile.name}</span>
+                  <span className="text-zinc-500 font-mono tabular-nums shrink-0">
+                    {formatBytes(uploadedFile.sizeBytes)}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setUploadedFile(null);
+                    if (fileInputRef.current) fileInputRef.current.value = '';
+                  }}
+                  className="font-medium text-zinc-600 hover:text-red-700 cursor-pointer shrink-0 ml-3"
+                >
+                  Remove
+                </button>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label
+                  htmlFor="doc-jurisdiction"
+                  className="block text-xs font-medium text-slate-700 mb-1.5"
+                >
+                  Jurisdiction hint (optional)
+                </label>
+                <select
+                  id="doc-jurisdiction"
+                  value={jurisdiction}
+                  onChange={(e) => setJurisdiction(e.target.value)}
+                  className="w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-slate-900"
+                >
+                  {JURISDICTIONS.map((j) => (
+                    <option key={j} value={j}>
+                      {j}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between mb-1.5">
+                <label htmlFor="doc-paste" className="text-xs font-medium text-slate-700">
+                  Or paste contract / notice text directly
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setTextContent(SAMPLE_DOCUMENT_TEXT)}
+                  className="text-xs font-medium text-amber-700 hover:text-amber-800 cursor-pointer"
+                >
+                  Load sample commercial lease
+                </button>
+              </div>
+              <textarea
+                id="doc-paste"
+                value={textContent}
+                onChange={(e) => setTextContent(e.target.value)}
+                rows={7}
+                placeholder="Paste lease agreements, NDAs, Section 138 legal notices, or FIR text here…"
+                className="w-full rounded-lg border border-zinc-300 px-3.5 py-2.5 text-xs font-mono leading-relaxed text-slate-900 placeholder:text-zinc-400"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-3 pt-3 border-t border-zinc-200">
+              {documents.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setViewMode('detail')}
+                  className="px-4 py-2 text-xs font-medium rounded-lg border border-zinc-300 text-slate-700 hover:bg-zinc-50 cursor-pointer"
+                >
+                  Back to last review
+                </button>
+              )}
+              <button
+                type="submit"
+                disabled={analyzing}
+                className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 transition-colors cursor-pointer disabled:opacity-60"
+              >
+                {analyzing ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
+                    <span>Reading & analyzing document…</span>
+                  </>
+                ) : (
+                  <span>Run structured analysis</span>
+                )}
+              </button>
+            </div>
+          </form>
+
+          {/* Saved Reviews Grid below upload form */}
+          {documents.length > 0 && (
+            <div className="max-w-4xl">
+              <h3 className="text-xs font-semibold text-slate-900 mb-3">
+                Previously analyzed documents ({documents.length})
+              </h3>
+              <div className="bg-white border border-zinc-200 rounded-xl divide-y divide-zinc-100 overflow-hidden">
+                {documents.map((docItem) => {
+                  const s = riskStyles(docItem.overallRisk);
+                  return (
+                    <div
+                      key={docItem.id}
+                      className="px-4 py-3 flex items-center justify-between gap-4 hover:bg-zinc-50/70"
+                    >
                       <button
                         type="button"
                         onClick={() => {
                           setSelectedDocId(docItem.id);
                           setViewMode('detail');
+                          setClauseFilter('All');
+                          setReportTab('all');
                         }}
                         className="flex-1 text-left min-w-0 cursor-pointer"
                       >
-                        <p
-                          className={`text-xs truncate ${
-                            active ? 'font-semibold text-slate-900' : 'font-medium text-slate-800'
-                          }`}
-                        >
+                        <p className="text-xs font-semibold text-slate-900 truncate">
                           {docItem.title}
                         </p>
                         <p className="text-[11px] text-zinc-500 mt-0.5 truncate">
-                          <span className={severityLabelStyle(docItem.overallRisk)}>
-                            {docItem.overallRisk} risk
-                          </span>
+                          <span className={`font-medium ${s.text}`}>{s.label}</span>
                           {' · '}
-                          <span className="font-mono tabular-nums">
-                            {docItem.highRiskCount} high
-                          </span>
+                          {docItem.docType}
                           {' · '}
-                          {formatTimestamp(docItem.createdAt)}
+                          {docItem.jurisdiction}
+                          {' · '}
+                          <span className="font-mono">{formatTimestamp(docItem.createdAt)}</span>
                         </p>
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDelete(docItem.id)}
-                        aria-label={`Delete ${docItem.title}`}
-                        className="opacity-0 group-hover:opacity-100 p-1 text-zinc-400 hover:text-red-700 cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => exportAnalysisPdf(docItem)}
+                          className="text-xs font-medium text-slate-700 hover:text-amber-700 cursor-pointer"
+                        >
+                          PDF
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDelete(docItem.id)}
+                          aria-label={`Delete ${docItem.title}`}
+                          className="p-1 text-zinc-400 hover:text-red-700 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
+                  );
+                })}
+              </div>
             </div>
           )}
-        </aside>
+        </div>
+      ) : (
+        /* Split-Screen View: Document Preview (Left) + Interactive Analysis (Right) */
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+          {/* Left: Document Preview */}
+          <div className="lg:col-span-5">{renderLeftPreview()}</div>
 
-        {/* Main Detail / Upload Area */}
-        <section className="lg:col-span-8 bg-white border border-zinc-200 rounded-xl p-6">
-          {viewMode === 'new' || !activeDoc ? (
-            <form onSubmit={handleAnalyze} className="space-y-5">
-              <div>
-                <h2 className="font-display text-lg font-semibold text-slate-900">
-                  Submit a document for risk review
-                </h2>
-                <p className="text-xs text-zinc-500 mt-0.5">
-                  Upload a PDF/image/text agreement or paste clauses below. Original binary files are
-                  analyzed in-memory and never stored raw in your database.
-                </p>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          {/* Right: Structured Interactive Legal Analysis */}
+          <div className="lg:col-span-7 space-y-5">
+            {/* Classification & Jurisdiction Card */}
+            <section className="bg-white border border-zinc-200 rounded-xl p-5 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
-                  <label
-                    htmlFor="doc-jurisdiction"
-                    className="block text-xs font-medium text-slate-700 mb-1.5"
-                  >
-                    Jurisdiction focus
-                  </label>
-                  <select
-                    id="doc-jurisdiction"
-                    value={jurisdiction}
-                    onChange={(e) => setJurisdiction(e.target.value)}
-                    className="w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-slate-900"
-                  >
-                    {JURISDICTIONS.map((j) => (
-                      <option key={j} value={j}>
-                        {j}
-                      </option>
-                    ))}
-                  </select>
+                  <p className="text-xs text-zinc-500">
+                    {activeDoc.docType} · {activeDoc.jurisdiction}
+                  </p>
+                  <h2 className="mt-1 font-display text-2xl font-semibold text-slate-900 leading-snug">
+                    {activeDoc.title}
+                  </h2>
                 </div>
+                <span className={`text-xs font-semibold shrink-0 ${riskStyles(activeDoc.overallRisk).text}`}>
+                  {riskStyles(activeDoc.overallRisk).label} overall
+                </span>
+              </div>
 
+              <p className="text-sm text-zinc-700 leading-relaxed">{activeDoc.summary}</p>
+
+              {/* Inline Risk Distribution Summary */}
+              <div className="grid grid-cols-3 gap-3 pt-3 border-t border-zinc-100 text-xs">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                    File upload (PDF, image, TXT · max 8 MB)
-                  </label>
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept=".pdf,.txt,.md,image/png,image/jpeg,image/webp"
-                    onChange={handleFileChange}
-                    className="w-full text-xs text-zinc-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-md file:border-0 file:text-xs file:font-medium file:bg-slate-900 file:text-white hover:file:bg-slate-800 cursor-pointer"
-                  />
+                  <p className="text-zinc-500">High Risk</p>
+                  <p className="mt-0.5 font-mono text-lg font-semibold text-red-700 tabular-nums">
+                    {matrixCounts.high}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-zinc-500">Medium Risk</p>
+                  <p className="mt-0.5 font-mono text-lg font-semibold text-amber-700 tabular-nums">
+                    {matrixCounts.medium}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-zinc-500">Standard</p>
+                  <p className="mt-0.5 font-mono text-lg font-semibold text-emerald-700 tabular-nums">
+                    {matrixCounts.standard}
+                  </p>
                 </div>
               </div>
+            </section>
 
-              {uploadedFile && (
-                <div className="flex items-center justify-between rounded-lg border border-zinc-200 bg-zinc-50 px-3.5 py-2.5 text-xs">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <FileText className="w-4 h-4 text-amber-700 shrink-0" />
-                    <span className="font-medium text-slate-800 truncate">{uploadedFile.name}</span>
-                    <span className="text-zinc-500 font-mono tabular-nums shrink-0">
-                      {uploadedFile.sizeKb} KB
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setUploadedFile(null);
-                      if (fileInputRef.current) fileInputRef.current.value = '';
-                    }}
-                    className="text-zinc-500 hover:text-slate-900 font-medium cursor-pointer shrink-0 ml-2"
-                  >
-                    Remove
-                  </button>
-                </div>
-              )}
-
-              <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <label htmlFor="doc-text" className="text-xs font-medium text-slate-700">
-                    Or paste contract / legal notice text
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => setTextContent(SAMPLE_CLAUSE_TEXT)}
-                    className="text-xs font-medium text-amber-700 hover:text-amber-800 cursor-pointer"
-                  >
-                    Load sample excerpt
-                  </button>
-                </div>
-                <textarea
-                  id="doc-text"
-                  value={textContent}
-                  onChange={(e) => setTextContent(e.target.value)}
-                  rows={8}
-                  placeholder="Paste agreement clauses, employment terms, lease deeds, or legal notice text here…"
-                  className="w-full rounded-lg border border-zinc-300 px-3.5 py-2.5 text-xs font-mono leading-relaxed text-slate-900 placeholder:text-zinc-400 focus:border-slate-900"
-                />
-              </div>
-
-              {error && (
-                <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
-                  <span>{error}</span>
-                </div>
-              )}
-
-              <div className="flex items-center justify-end gap-3 pt-2 border-t border-zinc-200">
-                {documents.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setViewMode('detail')}
-                    className="px-4 py-2 text-xs font-medium rounded-lg border border-zinc-300 text-slate-700 hover:bg-zinc-50 cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                )}
+            {/* Report Section Switcher */}
+            <div className="flex flex-wrap items-center gap-1 p-1 bg-zinc-100 rounded-lg w-fit">
+              {(
+                [
+                  { id: 'all', label: 'All Sections' },
+                  { id: 'matrix', label: `Risk Matrix (${activeDoc.flaggedClauses.length})` },
+                  {
+                    id: 'missing',
+                    label: `Missing (${activeDoc.missingProtections?.length || 0})`,
+                  },
+                  { id: 'redlines', label: `Redlines (${highRiskClauses.length})` },
+                ] as const
+              ).map((tab) => (
                 <button
-                  type="submit"
-                  disabled={analyzing}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 transition-colors cursor-pointer disabled:opacity-60"
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setReportTab(tab.id)}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                    reportTab === tab.id
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-zinc-600 hover:text-slate-900'
+                  }`}
                 >
-                  {analyzing ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
-                      <span>Analyzing clauses…</span>
-                    </>
-                  ) : (
-                    <span>Run Indian law review</span>
-                  )}
+                  {tab.label}
                 </button>
-              </div>
-            </form>
-          ) : (
-            <div className="space-y-6">
-              <div className="pb-4 border-b border-zinc-200">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div>
-                    <p className="text-xs text-zinc-500">
-                      {activeDoc.docType} · {activeDoc.jurisdiction} ·{' '}
-                      <span className="font-mono">{formatTimestamp(activeDoc.createdAt)}</span>
-                    </p>
-                    <h2 className="mt-1 font-display text-xl font-semibold text-slate-900">
-                      {activeDoc.title}
-                    </h2>
+              ))}
+            </div>
+
+            {/* Key Parties, Effective Dates & Critical Deadlines */}
+            {reportTab === 'all' &&
+              ((activeDoc.parties && activeDoc.parties.length > 0) ||
+                (activeDoc.deadlines && activeDoc.deadlines.length > 0) ||
+                (activeDoc.effectiveDate && activeDoc.effectiveDate !== 'Not specified')) && (
+                <section className="bg-white border border-zinc-200 rounded-xl p-5 space-y-4">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2 pb-3 border-b border-zinc-100">
+                    <h3 className="font-display text-base font-semibold text-slate-900">
+                      Key Parties, Effective Dates & Critical Deadlines
+                    </h3>
+                    {activeDoc.effectiveDate && (
+                      <span className="text-xs font-mono text-zinc-600">
+                        Effective: {activeDoc.effectiveDate}
+                      </span>
+                    )}
                   </div>
-                  <div className="text-right shrink-0">
-                    <p className={`text-sm ${severityLabelStyle(activeDoc.overallRisk)}`}>
-                      {activeDoc.overallRisk} overall risk
-                    </p>
-                    <p className="text-xs font-mono text-zinc-500 tabular-nums mt-0.5">
-                      {activeDoc.highRiskCount} high-risk flagged
-                    </p>
+
+                  {activeDoc.parties && activeDoc.parties.length > 0 && (
+                    <div>
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 mb-2">
+                        <Users className="w-3.5 h-3.5 text-zinc-500" />
+                        <span>Key parties</span>
+                      </div>
+                      <ul className="divide-y divide-zinc-100 text-xs">
+                        {activeDoc.parties.map((p, i) => (
+                          <li key={`${p.name}-${i}`} className="py-2 flex items-baseline justify-between gap-4">
+                            <span className="font-medium text-slate-900">{p.name}</span>
+                            <span className="text-zinc-500 text-right shrink-0">{p.role}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {activeDoc.deadlines && activeDoc.deadlines.length > 0 && (
+                    <div className="pt-2">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 mb-2">
+                        <CalendarClock className="w-3.5 h-3.5 text-amber-700" />
+                        <span>Critical deadlines & notice windows</span>
+                      </div>
+                      <ul className="divide-y divide-zinc-100 text-xs">
+                        {activeDoc.deadlines.map((d, i) => (
+                          <li key={`${d.label}-${i}`} className="py-2.5 space-y-0.5">
+                            <div className="flex items-baseline justify-between gap-3">
+                              <span className="font-medium text-slate-900">{d.label}</span>
+                              <span className="font-mono text-[11px] font-medium text-amber-800 shrink-0">
+                                {d.dateOrWindow}
+                              </span>
+                            </div>
+                            <p className="text-zinc-600 leading-relaxed">{d.significance}</p>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </section>
+              )}
+
+            {/* Risk Assessment Matrix */}
+            {(reportTab === 'all' || reportTab === 'matrix') && (
+              <section className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="font-display text-base font-semibold text-slate-900">
+                    Risk Assessment Matrix
+                  </h3>
+
+                  <div className="flex items-center gap-1">
+                    {(['All', 'High', 'Medium', 'Standard'] as const).map((lvl) => (
+                      <button
+                        key={lvl}
+                        type="button"
+                        onClick={() => setClauseFilter(lvl)}
+                        className={`px-2.5 py-1 text-[11px] font-medium rounded-md cursor-pointer transition-colors ${
+                          clauseFilter === lvl
+                            ? 'bg-slate-900 text-white'
+                            : 'bg-white border border-zinc-200 text-zinc-600 hover:bg-zinc-50'
+                        }`}
+                      >
+                        {lvl === 'High'
+                          ? 'High Risk'
+                          : lvl === 'Medium'
+                            ? 'Medium Risk'
+                            : lvl}
+                      </button>
+                    ))}
                   </div>
                 </div>
-                <p className="mt-3 text-sm text-zinc-700 leading-relaxed">{activeDoc.summary}</p>
-              </div>
 
-              <div>
-                <h3 className="text-xs font-semibold text-slate-900 mb-3">
-                  Clause findings ({activeDoc.flaggedClauses.length})
-                </h3>
-
-                {activeDoc.flaggedClauses.length === 0 ? (
-                  <div className="flex items-center gap-2 text-xs text-emerald-700 py-4">
-                    <CheckCircle2 className="w-4 h-4" />
-                    <span>No adverse clauses were flagged in this excerpt.</span>
+                {sortedFilteredClauses.length === 0 ? (
+                  <div className="bg-white border border-zinc-200 rounded-xl p-6 text-center text-xs text-zinc-500">
+                    <CheckCircle2 className="w-5 h-5 text-emerald-600 mx-auto mb-2" />
+                    No clauses in this risk category.
                   </div>
                 ) : (
-                  <div className="divide-y divide-zinc-200 border border-zinc-200 rounded-xl overflow-hidden">
-                    {activeDoc.flaggedClauses.map((clause, idx) => (
-                      <div key={`${clause.heading}-${idx}`} className="p-4 bg-white space-y-2">
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="flex items-center gap-2">
-                            {clause.severity === 'High' && (
-                              <AlertTriangle className="w-4 h-4 text-red-700 shrink-0" />
-                            )}
-                            <h4 className="text-sm font-semibold text-slate-900">
+                  <div className="space-y-3">
+                    {sortedFilteredClauses.map((clause, idx) => {
+                      const s = riskStyles(clause.severity);
+                      const isHigh = normalizeRisk(clause.severity) === 'High';
+                      return (
+                        <article
+                          key={`${clause.heading}-${idx}`}
+                          className={`bg-white border ${s.border} rounded-xl overflow-hidden`}
+                        >
+                          <div className={`px-4 py-2.5 ${s.headerBg} border-b ${s.border} flex items-center justify-between gap-3`}>
+                            <h4 className="text-xs font-semibold text-slate-900">
                               {clause.heading}
                             </h4>
+                            <span className={`inline-flex items-center gap-1 text-[11px] font-semibold shrink-0 ${s.text}`}>
+                              {isHigh && <AlertTriangle className="w-3.5 h-3.5" />}
+                              {s.label}
+                            </span>
                           </div>
-                          <span className={`text-xs shrink-0 ${severityLabelStyle(clause.severity)}`}>
-                            {clause.severity}
-                          </span>
-                        </div>
 
-                        <p className="text-xs text-zinc-700 leading-relaxed">{clause.issue}</p>
+                          <div className="p-4 space-y-2.5 text-xs">
+                            {clause.exactQuote && (
+                              <blockquote className="rounded-lg bg-zinc-50 border border-zinc-200 px-3 py-2 text-[11.5px] font-mono text-zinc-700 leading-relaxed">
+                                “{clause.exactQuote}”
+                              </blockquote>
+                            )}
 
-                        <div className="pt-1.5 text-xs text-zinc-600">
-                          <span className="font-semibold text-slate-900">Recommended edit: </span>
-                          {clause.recommendation}
-                        </div>
+                            <div>
+                              <span className="font-semibold text-slate-900">Plain-English explanation: </span>
+                              <span className="text-zinc-700 leading-relaxed">{clause.issue}</span>
+                            </div>
 
-                        <p className="text-[11px] font-mono text-amber-800 pt-1">
-                          Reference: {clause.indianLawRef}
-                        </p>
-                      </div>
-                    ))}
+                            {clause.recommendation && (
+                              <div>
+                                <span className="font-semibold text-slate-900">Recommendation: </span>
+                                <span className="text-zinc-700 leading-relaxed">
+                                  {clause.recommendation}
+                                </span>
+                              </div>
+                            )}
+
+                            <p className="text-[11px] font-mono text-amber-800 pt-0.5">
+                              {clause.indianLawRef}
+                            </p>
+                          </div>
+                        </article>
+                      );
+                    })}
                   </div>
                 )}
-              </div>
-            </div>
-          )}
-        </section>
-      </div>
+              </section>
+            )}
+
+            {/* Missing Standard Protections */}
+            {(reportTab === 'all' || reportTab === 'missing') && (
+              <section className="bg-white border border-zinc-200 rounded-xl p-5 space-y-3">
+                <div className="flex items-center gap-2">
+                  <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0" />
+                  <h3 className="font-display text-base font-semibold text-slate-900">
+                    Missing Standard Protections
+                  </h3>
+                </div>
+
+                {!activeDoc.missingProtections || activeDoc.missingProtections.length === 0 ? (
+                  <p className="text-xs text-zinc-500">
+                    No critical missing standard protections were detected in this review.
+                  </p>
+                ) : (
+                  <ul className="divide-y divide-zinc-100">
+                    {activeDoc.missingProtections.map((item, i) => (
+                      <li key={`${item.clause}-${i}`} className="py-3 space-y-1 text-xs">
+                        <p className="font-semibold text-slate-900">{item.clause}</p>
+                        <p className="text-zinc-600 leading-relaxed">{item.importance}</p>
+                        <p className="text-slate-800 leading-relaxed">
+                          <span className="font-medium text-amber-800">Suggested addition: </span>
+                          {item.suggestedFix}
+                        </p>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+            )}
+
+            {/* Actionable Redline Suggestions (Exact Revised Wording for Every High-Risk Clause) */}
+            {(reportTab === 'all' || reportTab === 'redlines') && (
+              <section className="bg-white border border-zinc-200 rounded-xl p-5 space-y-4">
+                <div>
+                  <h3 className="font-display text-base font-semibold text-slate-900">
+                    Actionable Redline Suggestions
+                  </h3>
+                  <p className="text-xs text-zinc-500 mt-0.5">
+                    Proposed balanced replacement wording for every High-Risk clause under Indian
+                    law.
+                  </p>
+                </div>
+
+                {highRiskClauses.length === 0 ? (
+                  <p className="text-xs text-emerald-700">
+                    No High-Risk clauses require mandatory redlining in this document.
+                  </p>
+                ) : (
+                  <div className="space-y-4">
+                    {highRiskClauses.map((clause, idx) => {
+                      const copyKey = `redline-${idx}`;
+                      const revised = clause.redlineWording || clause.recommendation;
+                      return (
+                        <div
+                          key={`${clause.heading}-redline-${idx}`}
+                          className="border border-red-200 rounded-xl overflow-hidden"
+                        >
+                          <div className="px-4 py-2.5 bg-red-50/60 border-b border-red-200 flex items-center justify-between gap-3">
+                            <div className="min-w-0">
+                              <p className="text-xs font-semibold text-slate-900 truncate">
+                                {clause.heading}
+                              </p>
+                              <p className="text-[11px] font-mono text-red-800 truncate">
+                                {clause.indianLawRef}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopy(copyKey, revised)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md border border-zinc-300 bg-white text-slate-800 hover:bg-zinc-50 cursor-pointer shrink-0"
+                            >
+                              {copiedId === copyKey ? (
+                                <>
+                                  <Check className="w-3 h-3 text-emerald-700" />
+                                  <span>Copied</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3 h-3" />
+                                  <span>Copy wording</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+                          <div className="p-4 bg-white space-y-2 text-xs">
+                            <p className="text-[11px] font-medium text-emerald-800">
+                              Suggested revised clause
+                            </p>
+                            <p className="text-slate-900 font-mono leading-relaxed whitespace-pre-wrap">
+                              {revised}
+                            </p>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
