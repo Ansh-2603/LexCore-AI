@@ -12,6 +12,12 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const GEMINI_MODEL = 'gemini-helium';
+const MAX_UPLOAD_BYTES = 12 * 1024 * 1024;
+const STANDARD_AI_TIMEOUT_MS = 60_000;
+const ANALYZE_AI_TIMEOUT_MS = 95_000;
+const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const DOCX_MIME =
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
@@ -29,7 +35,38 @@ function requireApiKey(res: Response): boolean {
   return true;
 }
 
+class AiTimeoutError extends Error {
+  constructor(ms: number) {
+    super(`AI_TIMEOUT_${Math.round(ms / 1000)}S`);
+    this.name = 'AiTimeoutError';
+  }
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new AiTimeoutError(timeoutMs)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function isSafeHttpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
 function isRetryableQuotaOrTransient(error: unknown): boolean {
+  if (error instanceof AiTimeoutError) return false;
   const raw = (error instanceof Error ? error.message : String(error)).toLowerCase();
   if (raw.includes('daily') || raw.includes('per day') || raw.includes('billing')) {
     return false;
@@ -49,11 +86,15 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function callWithRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
+async function callWithRetry<T>(
+  fn: () => Promise<T>,
+  maxRetries = 2,
+  timeoutMs = STANDARD_AI_TIMEOUT_MS
+): Promise<T> {
   let lastError: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
-      return await fn();
+      return await withTimeout(fn(), timeoutMs);
     } catch (error) {
       lastError = error;
       if (attempt >= maxRetries || !isRetryableQuotaOrTransient(error)) {
@@ -77,6 +118,13 @@ function formatAiError(
   const lower = raw.toLowerCase();
   console.error('[LexCore AI] Gemini error:', raw);
 
+  if (error instanceof AiTimeoutError || lower.includes('timeout') || lower.includes('timed out')) {
+    return {
+      status: 504,
+      message:
+        'The AI request took too long and timed out. Please retry in a moment or try a shorter excerpt.',
+    };
+  }
   if (lower.includes('api_key') || lower.includes('permission_denied') || lower.includes('403')) {
     return {
       status: 403,
@@ -93,9 +141,15 @@ function formatAiError(
       message: `AI request quota has been reached for now.${searchHint} Wait a moment and retry, or upgrade to a billing-enabled API key in Settings > Secrets.`,
     };
   }
+  if (lower.includes('503') || lower.includes('unavailable') || lower.includes('overloaded')) {
+    return {
+      status: 503,
+      message: 'The AI service is temporarily busy. Please wait a few seconds and retry.',
+    };
+  }
   return {
     status: 500,
-    message: raw || 'Unable to process the legal AI request right now.',
+    message: 'Unable to complete the legal AI request right now. Please try again in a moment.',
   };
 }
 
@@ -115,7 +169,27 @@ function safeJsonParse<T>(text: string | undefined, fallback: T): T {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '20mb' }));
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+  app.use(express.json({ limit: '18mb' }));
+  app.use((err: unknown, _req: Request, res: Response, next: express.NextFunction) => {
+    const bodyErr = err as { type?: string; status?: number };
+    if (bodyErr?.type === 'entity.too.large' || bodyErr?.status === 413) {
+      res.status(413).json({
+        error: 'Uploaded file is too large. Please upload a document smaller than 12 MB.',
+      });
+      return;
+    }
+    if (err instanceof SyntaxError && 'status' in err && bodyErr?.status === 400) {
+      res.status(400).json({ error: 'Invalid JSON request payload.' });
+      return;
+    }
+    next(err);
+  });
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true });
@@ -263,7 +337,12 @@ STRICT LEGAL CITATION & STRUCTURE RULES:
           for (const block of step.content ?? []) {
             if (block.type === 'text') {
               for (const ann of block.annotations ?? []) {
-                if (ann.type === 'url_citation' && ann.url && !seenUrls.has(ann.url)) {
+                if (
+                  ann.type === 'url_citation' &&
+                  typeof ann.url === 'string' &&
+                  isSafeHttpUrl(ann.url) &&
+                  !seenUrls.has(ann.url)
+                ) {
                   seenUrls.add(ann.url);
                   let label = ann.url;
                   try {
@@ -312,21 +391,42 @@ STRICT LEGAL CITATION & STRUCTURE RULES:
         jurisdiction?: string;
       };
 
-      const safeFileName = (fileName || 'Untitled Document').slice(0, 200);
+      const safeFileName = (typeof fileName === 'string' ? fileName : 'Untitled Document').slice(0, 200);
       const lowerName = safeFileName.toLowerCase();
-      const normalizedMime = (mimeType || '').toLowerCase();
-      const isDocx =
-        lowerName.endsWith('.docx') ||
-        normalizedMime ===
-          'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+      const normalizedMime = (typeof mimeType === 'string' ? mimeType : '').toLowerCase().trim();
+      const safeJurisdiction = typeof jurisdiction === 'string' ? jurisdiction.slice(0, 100) : '';
+      const isDocx = lowerName.endsWith('.docx') || normalizedMime === DOCX_MIME;
       const isPdf = lowerName.endsWith('.pdf') || normalizedMime === 'application/pdf';
-      const isImage = normalizedMime.startsWith('image/');
+      const isImage = ALLOWED_IMAGE_MIMES.has(normalizedMime);
+
+      if (typeof base64Data === 'string' && base64Data.length > 0) {
+        if (!isDocx && !isPdf && !isImage) {
+          res.status(400).json({
+            error:
+              'Unsupported file format. Please upload a PDF, scanned image (PNG, JPG, WEBP), DOCX, or plain text file.',
+          });
+          return;
+        }
+        const estimatedBytes = Math.floor((base64Data.length * 3) / 4);
+        if (estimatedBytes > MAX_UPLOAD_BYTES) {
+          res.status(413).json({
+            error: 'Uploaded file exceeds the 12 MB limit. Please compress or split the document.',
+          });
+          return;
+        }
+      }
 
       let resolvedText = typeof textContent === 'string' ? textContent.trim() : '';
       let extractedPreviewText = '';
 
       if (isDocx && typeof base64Data === 'string' && base64Data.length > 0) {
         const buffer = Buffer.from(base64Data, 'base64');
+        if (buffer.byteLength > MAX_UPLOAD_BYTES) {
+          res.status(413).json({
+            error: 'Uploaded DOCX file exceeds the 12 MB limit.',
+          });
+          return;
+        }
         const extracted = await mammoth.extractRawText({ buffer });
         resolvedText = (extracted.value || '').trim();
         extractedPreviewText = resolvedText.slice(0, 7800);
@@ -351,7 +451,7 @@ STRICT LEGAL CITATION & STRUCTURE RULES:
         return;
       }
 
-      const instructionPrompt = `Perform a comprehensive Indian legal review of the attached document ("${safeFileName}"). User jurisdiction hint: ${jurisdiction || 'India (General)'}.
+      const instructionPrompt = `Perform a comprehensive Indian legal review of the attached document ("${safeFileName}"). User jurisdiction hint: ${safeJurisdiction || 'India (General)'}.
 
 Examine the entire document carefully (even if scanned or multi-column) and produce a strict structured JSON report covering ALL required legal sections:
 1. Document Classification & Governing Jurisdiction:
@@ -393,14 +493,15 @@ Examine the entire document carefully (even if scanned or multi-column) and prod
           ]
         : `${instructionPrompt}\n\nDOCUMENT TEXT:\n${resolvedText.slice(0, 36000)}`;
 
-      const interaction = await callWithRetry(() =>
-        ai.interactions.create({
-          model: GEMINI_MODEL,
-          system_instruction:
-            'You are a senior Indian corporate, litigation, and regulatory counsel conducting an authoritative document review. Read uploaded PDFs and scanned images natively without relying on guesses. Quote clauses faithfully, write plain-English risk explanations, flag missing standard Indian protections, and draft exact revised redline wording for every High-Risk clause. Never fabricate reporter citations.',
-          input: inputPayload,
-          generation_config: { thinking_level: 'medium' },
-          store: false,
+      const interaction = await callWithRetry(
+        () =>
+          ai.interactions.create({
+            model: GEMINI_MODEL,
+            system_instruction:
+              'You are a senior Indian corporate, litigation, and regulatory counsel conducting an authoritative document review. Read uploaded PDFs and scanned images natively without relying on guesses. Quote clauses faithfully, write plain-English risk explanations, flag missing standard Indian protections, and draft exact revised redline wording for every High-Risk clause. Never fabricate reporter citations.',
+            input: inputPayload,
+            generation_config: { thinking_level: 'medium' },
+            store: false,
         response_format: {
           type: 'text',
           mime_type: 'application/json',
@@ -487,7 +588,9 @@ Examine the entire document carefully (even if scanned or multi-column) and prod
             ],
           },
           },
-        })
+        }),
+        2,
+        ANALYZE_AI_TIMEOUT_MS
       );
 
       const parsed = safeJsonParse<{
@@ -604,7 +707,12 @@ Examine the entire document carefully (even if scanned or multi-column) and prod
         question?: string;
       };
 
-      if (!citation || !actName) {
+      const safeCitation = typeof citation === 'string' ? citation.trim().slice(0, 160) : '';
+      const safeActName = typeof actName === 'string' ? actName.trim().slice(0, 180) : '';
+      const safeTitle = typeof title === 'string' ? title.trim().slice(0, 220) : '';
+      const safeQuestion = typeof question === 'string' ? question.trim().slice(0, 1200) : '';
+
+      if (!safeCitation || !safeActName) {
         res.status(400).json({ error: 'Citation and Act name are required.' });
         return;
       }
@@ -614,7 +722,7 @@ Examine the entire document carefully (even if scanned or multi-column) and prod
           model: GEMINI_MODEL,
           system_instruction:
             'You are an Indian constitutional and statutory scholar. Explain the specified provision clearly in structured markdown: (1) Core Principle & Legislative Intent, (2) Key Ingredients / Exceptions, (3) Notable Supreme Court Interpretation (do not fabricate citations — use verified landmark judgments only), and (4) Practical Application in India today. Keep it concise, accurate, and readable.',
-          input: `Provision: ${citation} — ${title || ''}\nAct/Source: ${actName}\nSpecific query: ${question?.trim() || 'Explain scope, landmark jurisprudence, and practical implications.'}`,
+          input: `Provision: ${safeCitation} — ${safeTitle}\nAct/Source: ${safeActName}\nSpecific query: ${safeQuestion || 'Explain scope, landmark jurisprudence, and practical implications.'}`,
           generation_config: { thinking_level: 'low' },
           store: false,
         })
@@ -638,15 +746,16 @@ Examine the entire document carefully (even if scanned or multi-column) and prod
         courtFilter?: string;
       };
 
-      const cleanQuery = (query || '').trim();
+      const cleanQuery = (typeof query === 'string' ? query : '').trim().slice(0, 400);
       if (cleanQuery.length < 2) {
         res.status(400).json({ error: 'Enter a statute, Article, or legal topic to search recent rulings.' });
         return;
       }
 
+      const safeCourt = typeof courtFilter === 'string' ? courtFilter.trim().slice(0, 120) : '';
       const courtScope =
-        courtFilter && courtFilter !== 'All Courts'
-          ? `Focus specifically on rulings from the ${courtFilter}.`
+        safeCourt && safeCourt !== 'All Courts'
+          ? `Focus specifically on rulings from the ${safeCourt}.`
           : 'Cover notable recent rulings from the Supreme Court of India and major High Courts (Delhi, Bombay, Karnataka, Madras, Calcutta, etc.).';
 
       const interaction = await callWithRetry(() =>
@@ -668,7 +777,12 @@ For each judgment you summarize, state clearly: Case Name, Court, Year/Date (onl
           for (const block of step.content ?? []) {
             if (block.type === 'text') {
               for (const ann of block.annotations ?? []) {
-                if (ann.type === 'url_citation' && ann.url && !seen.has(ann.url)) {
+                if (
+                  ann.type === 'url_citation' &&
+                  typeof ann.url === 'string' &&
+                  isSafeHttpUrl(ann.url) &&
+                  !seen.has(ann.url)
+                ) {
                   seen.add(ann.url);
                   let fallbackTitle = ann.url;
                   try {
@@ -707,7 +821,7 @@ For each judgment you summarize, state clearly: Case Name, Court, Year/Date (onl
         pair?: string;
       };
 
-      const cleanQuery = (query || '').trim();
+      const cleanQuery = (typeof query === 'string' ? query : '').trim().slice(0, 200);
       if (!cleanQuery) {
         res.status(400).json({ error: 'Please enter a section number or offence to map.' });
         return;
@@ -866,8 +980,8 @@ Special Clauses / Relief Sought: ${(specialTerms || 'Standard balanced Indian co
         jurisdiction?: string;
       };
 
-      const cleanSelected = (selectedText || '').trim();
-      const cleanInstruction = (instruction || '').trim();
+      const cleanSelected = (typeof selectedText === 'string' ? selectedText : '').trim();
+      const cleanInstruction = (typeof instruction === 'string' ? instruction : '').trim();
 
       if (cleanSelected.length < 4) {
         res.status(400).json({ error: 'Please highlight a paragraph or clause to rewrite.' });
@@ -878,10 +992,13 @@ Special Clauses / Relief Sought: ${(specialTerms || 'Standard balanced Indian co
         return;
       }
 
+      const safeTemplateType = (typeof templateType === 'string' ? templateType : 'Legal Document').slice(0, 120);
+      const safeJurisdiction = (typeof jurisdiction === 'string' ? jurisdiction : 'India').slice(0, 100);
+
       const interaction = await callWithRetry(() =>
         ai.interactions.create({
           model: GEMINI_MODEL,
-          system_instruction: `You are a senior Indian legal draftsman revising a highlighted excerpt from a "${(templateType || 'Legal Document').slice(0, 120)}" governed by Indian law (${(jurisdiction || 'India').slice(0, 100)}).
+          system_instruction: `You are a senior Indian legal draftsman revising a highlighted excerpt from a "${safeTemplateType}" governed by Indian law (${safeJurisdiction}).
 Return ONLY the revised clause/paragraph text in clean Markdown, ready to drop directly in place of the highlighted excerpt.
 Do NOT add conversational preamble, explanations, or surrounding markdown code fences. Preserve placeholders like [DATE] or [AMOUNT IN INR] unless instructed otherwise. Ensure compliance with Indian statutes (e.g., S.27 ICA, S.12(5) Arbitration & Conciliation Act, BNS/BNSS/BSA where relevant).`,
           input: `REWRITE INSTRUCTION: ${cleanInstruction.slice(0, 500)}

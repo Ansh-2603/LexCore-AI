@@ -64,14 +64,14 @@ export function Sidebar({
       {/* Mobile backdrop */}
       {mobileOpen && (
         <div
-          className="fixed inset-0 z-40 bg-slate-950/60 lg:hidden"
+          className="print:hidden fixed inset-0 z-40 bg-slate-950/60 backdrop-blur-[1px] lg:hidden"
           onClick={onCloseMobile}
           aria-hidden="true"
         />
       )}
 
       <aside
-        className={`fixed inset-y-0 left-0 z-50 flex flex-col bg-slate-950 text-slate-200 border-r border-slate-800/80 transition-all duration-200 lg:static lg:translate-x-0 ${
+        className={`print:hidden fixed inset-y-0 left-0 z-50 flex flex-col bg-slate-950 text-slate-200 border-r border-slate-800/80 transition-all duration-200 lg:static lg:translate-x-0 ${
           mobileOpen ? 'translate-x-0 w-64' : '-translate-x-full lg:translate-x-0'
         } ${collapsed ? 'lg:w-[72px]' : 'lg:w-64'}`}
       >
@@ -107,20 +107,29 @@ export function Sidebar({
                 type="button"
                 onClick={() => handleSelect(id)}
                 title={collapsed ? label : undefined}
-                className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                aria-current={active ? 'page' : undefined}
+                className={`group w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg text-sm font-medium transition-all duration-150 cursor-pointer whitespace-nowrap ${
                   collapsed ? 'lg:justify-center lg:px-0' : ''
                 } ${
                   active
-                    ? 'bg-slate-800 text-white'
+                    ? 'bg-slate-800/95 text-white shadow-xs ring-1 ring-inset ring-amber-400/25'
                     : 'text-slate-400 hover:text-slate-100 hover:bg-slate-900'
                 }`}
               >
-                <Icon
-                  className={`w-[18px] h-[18px] shrink-0 ${
-                    active ? 'text-amber-400' : 'text-slate-400'
-                  }`}
-                />
-                {(!collapsed || mobileOpen) && <span className="truncate">{label}</span>}
+                <span className="flex items-center gap-3 min-w-0">
+                  <Icon
+                    className={`w-[18px] h-[18px] shrink-0 transition-colors ${
+                      active ? 'text-amber-400' : 'text-slate-400 group-hover:text-slate-200'
+                    }`}
+                  />
+                  {(!collapsed || mobileOpen) && <span className="truncate">{label}</span>}
+                </span>
+                {active && (!collapsed || mobileOpen) && (
+                  <span
+                    aria-hidden="true"
+                    className="w-1 h-4 rounded-full bg-amber-400 shrink-0"
+                  />
+                )}
               </button>
             );
           })}

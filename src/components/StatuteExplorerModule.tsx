@@ -21,7 +21,11 @@ import {
   LawCrossReference,
 } from '../data/indianLegalReference';
 import { toggleBookmarkRecord } from '../lib/workspaceData';
+import { postJsonWithTimeout } from '../lib/apiClient';
 import { StatuteBookmark, StatuteJumpTarget } from '../types/legal';
+import { useToast } from './ToastProvider';
+import { EmptyState } from './EmptyState';
+import { CaseLawSkeleton } from './Skeletons';
 
 interface StatuteExplorerModuleProps {
   uid: string;
@@ -59,6 +63,7 @@ export function StatuteExplorerModule({
   bookmarks,
   initialTarget,
 }: StatuteExplorerModuleProps) {
+  const toast = useToast();
   const [activeTab, setActiveTab] = useState<ExplorerTab>('constitution');
   const [error, setError] = useState('');
 
@@ -166,20 +171,11 @@ export function StatuteExplorerModule({
     setFetchingJudgments(true);
 
     try {
-      const res = await fetch('/api/legal/recent-judgments', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: targetQuery, courtFilter }),
-      });
-      const data = (await res.json()) as {
+      const data = await postJsonWithTimeout<{
         summaryMarkdown?: string;
         sources?: GroundedSource[];
         fetchedAt?: string;
-        error?: string;
-      };
-      if (!res.ok) {
-        throw new Error(data.error || 'Unable to fetch recent judgments.');
-      }
+      }>('/api/legal/recent-judgments', { query: targetQuery, courtFilter }, { timeoutMs: 70_000 });
       setGroundedResult({
         query: targetQuery,
         courtFilter,
@@ -187,8 +183,11 @@ export function StatuteExplorerModule({
         sources: Array.isArray(data.sources) ? data.sources : [],
         fetchedAt: data.fetchedAt || new Date().toISOString(),
       });
+      toast.success('Fetched grounded Indian court judgments.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to reach live case law search.');
+      const msg = err instanceof Error ? err.message : 'Unable to reach live case law search.';
+      setError(msg);
+      toast.error(msg);
     } finally {
       setFetchingJudgments(false);
     }
@@ -218,6 +217,7 @@ export function StatuteExplorerModule({
       return;
     }
     try {
+      const wasSaved = Boolean(bookmarkMap.get(article.id)?.id);
       await toggleBookmarkRecord({
         ownerId: uid,
         existingBookmarkId: bookmarkMap.get(article.id)?.id,
@@ -228,8 +228,15 @@ export function StatuteExplorerModule({
         category: article.part,
         summary: article.plainEnglish,
       });
+      toast.success(
+        wasSaved
+          ? `Removed ${article.articleNumber} from bookmarks.`
+          : `Saved ${article.articleNumber} to bookmarks.`
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to update bookmark.');
+      const msg = err instanceof Error ? err.message : 'Unable to update bookmark.';
+      setError(msg);
+      toast.error(msg);
     }
   };
 
@@ -239,25 +246,26 @@ export function StatuteExplorerModule({
     setError('');
     setExplainingArticle(true);
     try {
-      const res = await fetch('/api/legal/statute-explain', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const data = await postJsonWithTimeout<{ explanation?: string }>(
+        '/api/legal/statute-explain',
+        {
           citation: activeArticle.articleNumber,
           actName: 'Constitution of India',
           title: activeArticle.title,
           question: articleQuestion,
-        }),
-      });
-      const data = (await res.json()) as { explanation?: string; error?: string };
-      if (!res.ok) throw new Error(data.error || 'Could not generate commentary.');
+        },
+        { timeoutMs: 70_000 }
+      );
       setArticleExplanations((prev) => ({
         ...prev,
         [activeArticle.id]: data.explanation || '',
       }));
       setArticleQuestion('');
+      toast.success(`Commentary ready for ${activeArticle.articleNumber}.`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to explain Article.');
+      const msg = err instanceof Error ? err.message : 'Unable to explain Article.';
+      setError(msg);
+      toast.error(msg);
     } finally {
       setExplainingArticle(false);
     }
@@ -269,23 +277,26 @@ export function StatuteExplorerModule({
     setError('');
     setLookingUpXref(true);
     try {
-      const res = await fetch('/api/legal/cross-reference-lookup', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const data = await postJsonWithTimeout<{ rows?: LawCrossReference[] }>(
+        '/api/legal/cross-reference-lookup',
+        {
           query: q,
           pair: xrefPair === 'All' ? undefined : xrefPair,
-        }),
-      });
-      const data = (await res.json()) as { rows?: LawCrossReference[]; error?: string };
-      if (!res.ok) throw new Error(data.error || 'Unable to convert section.');
+        },
+        { timeoutMs: 70_000 }
+      );
       if (!data.rows || data.rows.length === 0) {
-        setError(`No direct mapping found for "${q}". Try specifying IPC, CrPC, IEA, BNS, BNSS, or BSA.`);
+        const msg = `No direct mapping found for "${q}". Try specifying IPC, CrPC, IEA, BNS, BNSS, or BSA.`;
+        setError(msg);
+        toast.info(msg);
         return;
       }
       setCustomXrefRows((prev) => [...data.rows!, ...prev]);
+      toast.success(`Added ${data.rows.length} cross-reference mapping${data.rows.length > 1 ? 's' : ''}.`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to look up section mapping.');
+      const msg = err instanceof Error ? err.message : 'Unable to look up section mapping.';
+      setError(msg);
+      toast.error(msg);
     } finally {
       setLookingUpXref(false);
     }
@@ -296,10 +307,10 @@ export function StatuteExplorerModule({
       {/* Header with Live Case Law Grounding Toggle */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-zinc-200">
         <div>
-          <h1 className="font-display text-2xl font-semibold text-slate-900">
-            Statute & Constitution Explorer
+          <h1 className="font-display text-2xl sm:text-3xl font-semibold text-slate-900">
+            Statute &amp; Constitution Explorer
           </h1>
-          <p className="text-xs text-zinc-500 mt-0.5">
+          <p className="text-xs text-zinc-500 mt-1">
             Constitution of India analysis, IPC/CrPC/IEA ↔ BNS/BNSS/BSA cross-reference, and live
             grounded judgments.
           </p>
@@ -444,9 +455,22 @@ export function StatuteExplorerModule({
                 </span>
               </div>
               {filteredArticles.length === 0 ? (
-                <p className="p-6 text-xs text-zinc-500 text-center">
-                  No matching Constitutional Articles found.
-                </p>
+                <EmptyState
+                  compact
+                  icon={Bookmark}
+                  title={showSavedOnly ? 'No bookmarked Articles yet' : 'No matching Articles'}
+                  description={
+                    showSavedOnly
+                      ? 'Save any Constitutional Article to keep it pinned in your quick-reference list.'
+                      : 'Try searching by Article number, Part, or legal doctrine.'
+                  }
+                  ctaLabel={showSavedOnly ? 'Show all Articles' : 'Reset search'}
+                  onCta={() => {
+                    setShowSavedOnly(false);
+                    setConstSearch('');
+                    setConstPart('All Parts');
+                  }}
+                />
               ) : (
                 <ul className="divide-y divide-zinc-100 max-h-[640px] overflow-y-auto">
                   {filteredArticles.map((art) => {
@@ -879,17 +903,7 @@ export function StatuteExplorerModule({
             </div>
           </div>
 
-          {fetchingJudgments && (
-            <div className="bg-white border border-zinc-200 rounded-xl p-10 text-center space-y-2">
-              <Loader2 className="w-6 h-6 animate-spin text-amber-700 mx-auto" />
-              <p className="text-sm font-medium text-slate-900">
-                Fetching recent Indian judgments via live web grounding…
-              </p>
-              <p className="text-xs text-zinc-500">
-                Collecting Supreme Court & High Court rulings and verifying source citations.
-              </p>
-            </div>
-          )}
+          {fetchingJudgments && <CaseLawSkeleton />}
 
           {!fetchingJudgments && groundedResult && (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
@@ -953,15 +967,16 @@ export function StatuteExplorerModule({
           )}
 
           {!fetchingJudgments && !groundedResult && (
-            <div className="bg-white border border-zinc-200 rounded-xl p-12 text-center">
-              <Globe className="w-8 h-8 text-zinc-300 mx-auto mb-3" />
-              <p className="text-sm font-medium text-slate-900">
-                Search live Indian case law
-              </p>
-              <p className="mt-1 text-xs text-zinc-500 max-w-md mx-auto">
-                Toggle “Fetch Recent Judgments” above or pick a topic to retrieve current Supreme
-                Court and High Court rulings with clickable source links.
-              </p>
+            <div className="bg-white border border-zinc-200 rounded-xl">
+              <EmptyState
+                icon={Globe}
+                title="Search live Indian case law"
+                description="Fetch current Supreme Court and High Court rulings via live Google Search grounding with clickable source links."
+                ctaLabel="Explore Article 21 rulings"
+                onCta={() =>
+                  void fetchRecentJudgments('Article 21 Right to Privacy and digital surveillance')
+                }
+              />
             </div>
           )}
         </div>

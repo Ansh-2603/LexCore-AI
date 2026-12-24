@@ -14,6 +14,7 @@ import {
   List,
   ListOrdered,
   Loader2,
+  Printer,
   Save,
   Sparkles,
   Trash2,
@@ -22,6 +23,10 @@ import {
 } from 'lucide-react';
 import { AI_REWRITE_PRESETS, LEGAL_DRAFT_TEMPLATES } from '../data/draftTemplates';
 import { exportDraftAsDocx, exportDraftAsPdf } from '../lib/exportDraft';
+import { postJsonWithTimeout } from '../lib/apiClient';
+import { useToast } from './ToastProvider';
+import { EmptyState } from './EmptyState';
+import { DraftEditorSkeleton } from './Skeletons';
 import {
   deleteDraftRecord,
   formatTimestamp,
@@ -52,6 +57,7 @@ export function LegalDrafterModule({
   drafts,
   initialDraftId,
 }: LegalDrafterModuleProps) {
+  const toast = useToast();
   const [selectedDraftId, setSelectedDraftId] = useState<string>(initialDraftId || '');
   const [templateId, setTemplateId] = useState<string>(LEGAL_DRAFT_TEMPLATES[0].id);
   const [title, setTitle] = useState('');
@@ -204,10 +210,9 @@ export function LegalDrafterModule({
 
     setGenerating(true);
     try {
-      const res = await fetch('/api/legal/draft', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const data = await postJsonWithTimeout<{ content?: string }>(
+        '/api/legal/draft',
+        {
           templateType: activeTemplate.label,
           title: resolvedTitle,
           jurisdiction: jurisdiction.trim() || activeTemplate.defaultJurisdiction,
@@ -215,10 +220,9 @@ export function LegalDrafterModule({
           structuredFields,
           keyFacts: primaryFacts,
           specialTerms,
-        }),
-      });
-      const data = (await res.json()) as { content?: string; error?: string };
-      if (!res.ok) throw new Error(data.error || 'Could not generate legal draft.');
+        },
+        { timeoutMs: 70_000 }
+      );
 
       const content = data.content || '';
       setDraftContent(content);
@@ -239,8 +243,11 @@ export function LegalDrafterModule({
       setSelectedDraftId(newId);
       setHasUnsavedChanges(false);
       setNotice('Draft generated and saved to Firestore. Highlight any paragraph to use AI Rewrite.');
+      toast.success('Draft generated and saved to your library.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to generate draft.');
+      const msg = err instanceof Error ? err.message : 'Unable to generate draft.';
+      setError(msg);
+      toast.error(msg);
     } finally {
       setGenerating(false);
     }
@@ -249,7 +256,9 @@ export function LegalDrafterModule({
   const handleSaveToFirestore = async () => {
     if (!draftContent.trim()) return;
     if (!emailVerified) {
-      setError('Please verify your email address before saving drafts.');
+      const msg = 'Please verify your email address before saving drafts.';
+      setError(msg);
+      toast.error(msg);
       return;
     }
     setSaving(true);
@@ -266,6 +275,7 @@ export function LegalDrafterModule({
           content: draftContent,
         });
         setNotice('Draft updated in Firestore.');
+        toast.success('Draft changes saved.');
       } else {
         const newId = await saveDraftRecord({
           ownerId: uid,
@@ -277,10 +287,13 @@ export function LegalDrafterModule({
         });
         setSelectedDraftId(newId);
         setNotice('Draft saved to Firestore.');
+        toast.success('Draft saved to your library.');
       }
       setHasUnsavedChanges(false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not save draft to Firestore.');
+      const msg = err instanceof Error ? err.message : 'Could not save draft to Firestore.';
+      setError(msg);
+      toast.error(msg);
     } finally {
       setSaving(false);
     }
@@ -294,8 +307,11 @@ export function LegalDrafterModule({
       if (selectedDraftId === id) {
         handleResetNew();
       }
+      toast.info('Draft deleted.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not delete draft.');
+      const msg = err instanceof Error ? err.message : 'Could not delete draft.';
+      setError(msg);
+      toast.error(msg);
     }
   };
 
@@ -338,19 +354,18 @@ export function LegalDrafterModule({
     setNotice('');
     setRewriting(true);
     try {
-      const res = await fetch('/api/legal/draft-rewrite', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const data = await postJsonWithTimeout<{ rewritten?: string }>(
+        '/api/legal/draft-rewrite',
+        {
           selectedText: selectedSnippet,
           instruction,
           templateType: activeTemplate.label,
           jurisdiction: jurisdiction.trim() || activeTemplate.defaultJurisdiction,
-        }),
-      });
-      const data = (await res.json()) as { rewritten?: string; error?: string };
-      if (!res.ok || !data.rewritten) {
-        throw new Error(data.error || 'Could not rewrite the selected text.');
+        },
+        { timeoutMs: 70_000 }
+      );
+      if (!data.rewritten) {
+        throw new Error('Could not rewrite the selected text. Please try again.');
       }
 
       setPreviousDraftContent(draftContent);
@@ -375,8 +390,11 @@ export function LegalDrafterModule({
       setSelectionRange(null);
       setRewriteInstruction('');
       setNotice('Clause rewritten with AI. Review and click Save to Firestore to keep changes.');
+      toast.success('Selected clause rewritten.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'AI Rewrite failed.');
+      const msg = err instanceof Error ? err.message : 'AI Rewrite failed.';
+      setError(msg);
+      toast.error(msg);
     } finally {
       setRewriting(false);
     }
@@ -388,6 +406,7 @@ export function LegalDrafterModule({
     setPreviousDraftContent(null);
     setHasUnsavedChanges(true);
     setNotice('Reverted the last AI Rewrite.');
+    toast.info('Reverted the last AI Rewrite.');
   };
 
   const insertFormatting = (prefix: string, suffix = '') => {
@@ -411,8 +430,11 @@ export function LegalDrafterModule({
       await navigator.clipboard.writeText(draftContent);
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
+      toast.success('Draft copied to clipboard.');
     } catch {
-      setError('Unable to copy automatically. Select the text and copy manually.');
+      const msg = 'Unable to copy automatically. Select the text and copy manually.';
+      setError(msg);
+      toast.error(msg);
     }
   };
 
@@ -427,8 +449,11 @@ export function LegalDrafterModule({
         jurisdiction: jurisdiction.trim() || 'India',
         content: draftContent,
       });
+      toast.success('DOCX document downloaded.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not export DOCX file.');
+      const msg = err instanceof Error ? err.message : 'Could not export DOCX file.';
+      setError(msg);
+      toast.error(msg);
     } finally {
       setExportingDocx(false);
     }
@@ -444,18 +469,29 @@ export function LegalDrafterModule({
         jurisdiction: jurisdiction.trim() || 'India',
         content: draftContent,
       });
+      toast.success('PDF document exported.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not export PDF file.');
+      const msg = err instanceof Error ? err.message : 'Could not export PDF file.';
+      setError(msg);
+      toast.error(msg);
     }
+  };
+
+  const handlePrintDraft = () => {
+    if (!draftContent.trim()) return;
+    setEditorMode('preview');
+    window.setTimeout(() => window.print(), 80);
   };
 
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-zinc-200">
+      <div className="print:hidden flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-zinc-200">
         <div>
-          <h1 className="font-display text-2xl font-semibold text-slate-900">Legal Drafter</h1>
-          <p className="text-xs text-zinc-500 mt-0.5">
+          <h1 className="font-display text-2xl sm:text-3xl font-semibold text-slate-900">
+            Legal Drafter
+          </h1>
+          <p className="text-xs text-zinc-500 mt-1">
             Draft structured Indian agreements, legal notices, and RTI applications with highlight-to-rewrite AI editing and DOCX/PDF export.
           </p>
         </div>
@@ -471,7 +507,7 @@ export function LegalDrafterModule({
       </div>
 
       {/* Template Selector Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+      <div className="print:hidden grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
         {LEGAL_DRAFT_TEMPLATES.map((tpl) => {
           const active = tpl.id === templateId;
           return (
@@ -498,9 +534,9 @@ export function LegalDrafterModule({
         })}
       </div>
 
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start print:block">
         {/* Left: Dynamic Form + Saved Drafts */}
-        <div className="xl:col-span-5 space-y-5">
+        <div className="xl:col-span-5 space-y-5 print:hidden">
           <form
             onSubmit={handleGenerate}
             className="bg-white border border-zinc-200 rounded-xl p-5 space-y-4"
@@ -655,9 +691,12 @@ export function LegalDrafterModule({
               <span className="font-mono text-zinc-500 tabular-nums">{drafts.length}</span>
             </div>
             {drafts.length === 0 ? (
-              <p className="p-4 text-xs text-zinc-500">
-                Generated drafts are automatically saved to your Firestore library.
-              </p>
+              <EmptyState
+                compact
+                icon={FileSignature}
+                title="No saved drafts yet"
+                description="Fill in the template form above and generate a draft to store it in your library."
+              />
             ) : (
               <ul className="divide-y divide-zinc-100 max-h-60 overflow-y-auto">
                 {drafts.map((d) => {
@@ -731,9 +770,23 @@ export function LegalDrafterModule({
         </div>
 
         {/* Right: Editable Rich Markdown Workspace + AI Rewrite + Exports */}
-        <section className="xl:col-span-7 bg-white border border-zinc-200 rounded-xl overflow-hidden flex flex-col min-h-[640px]">
+        <section className="xl:col-span-7 bg-white border border-zinc-200 rounded-xl overflow-hidden flex flex-col min-h-[640px] print:border-0 print:rounded-none print:min-h-0">
+          {/* Print-Only Header */}
+          <div className="hidden print:block pb-4 mb-5 border-b-2 border-slate-900">
+            <div className="flex items-baseline justify-between gap-4">
+              <p className="font-display text-lg font-bold text-slate-900">LexCore AI</p>
+              <p className="text-[10px] font-mono text-amber-800">{activeTemplate.label}</p>
+            </div>
+            <h2 className="font-display text-xl font-semibold text-slate-900 mt-2">
+              {title.trim() || activeTemplate.label}
+            </h2>
+            <p className="text-[10px] text-zinc-500 mt-0.5">
+              Jurisdiction: {jurisdiction.trim() || 'India'}
+            </p>
+          </div>
+
           {/* Editor Top Action Bar */}
-          <div className="px-4 py-3 border-b border-zinc-200 flex flex-wrap items-center justify-between gap-2">
+          <div className="print:hidden px-4 py-3 border-b border-zinc-200 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-0.5 p-0.5 bg-zinc-100 rounded-lg">
               <button
                 type="button"
@@ -811,13 +864,22 @@ export function LegalDrafterModule({
                   <FileDown className="w-3.5 h-3.5 text-amber-700" />
                   <span>PDF</span>
                 </button>
+
+                <button
+                  type="button"
+                  onClick={handlePrintDraft}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-zinc-300 text-slate-700 hover:bg-zinc-50 cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5 text-slate-600" />
+                  <span>Print</span>
+                </button>
               </div>
             )}
           </div>
 
           {/* Formatting & Highlight AI Rewrite Bar */}
           {draftContent && (
-            <div className="border-b border-zinc-200 bg-zinc-50/70 px-4 py-2.5 space-y-2.5">
+            <div className="print:hidden border-b border-zinc-200 bg-zinc-50/70 px-4 py-2.5 space-y-2.5">
               {editorMode === 'edit' && (
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1">
@@ -948,16 +1010,17 @@ export function LegalDrafterModule({
           )}
 
           {/* Editor Body */}
-          <div className="flex-1 p-5 overflow-y-auto">
-            {!draftContent ? (
-              <div className="h-full flex flex-col items-center justify-center text-center py-16">
-                <FileSignature className="w-8 h-8 text-zinc-300 mb-3" />
-                <p className="text-sm font-medium text-slate-800">Ready to draft</p>
-                <p className="mt-1 text-xs text-zinc-500 max-w-sm leading-relaxed">
-                  Select one of the five Indian legal templates above, complete the form details, and click{' '}
-                  <strong className="text-slate-700">Generate Draft</strong> to edit, rewrite clauses with AI, save, or export as DOCX/PDF.
-                </p>
-              </div>
+          <div className="flex-1 p-5 overflow-y-auto print:p-0 print:overflow-visible">
+            {generating ? (
+              <DraftEditorSkeleton />
+            ) : !draftContent ? (
+              <EmptyState
+                icon={FileSignature}
+                title="Ready to draft"
+                description="Choose one of the five Indian legal templates above, fill in the details, and click Generate Draft to edit, rewrite clauses, save, or export."
+                ctaLabel="Focus draft form"
+                onCta={() => document.getElementById('draft-title')?.focus()}
+              />
             ) : editorMode === 'preview' ? (
               <div
                 onMouseUp={handlePreviewSelection}
@@ -979,6 +1042,13 @@ export function LegalDrafterModule({
                 aria-label="Draft markdown editor"
                 className="w-full h-full min-h-[500px] rounded-lg border border-zinc-300 p-4 text-xs font-mono leading-relaxed text-slate-900 focus:border-slate-900"
               />
+            )}
+
+            {/* Print-Only Legal Disclaimer Footer */}
+            {draftContent && (
+              <div className="hidden print:block mt-8 pt-3 border-t border-zinc-300 text-[10px] text-zinc-500">
+                LexCore AI — Informational draft only. Review with a qualified Advocate before execution.
+              </div>
             )}
           </div>
         </section>

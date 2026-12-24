@@ -146,7 +146,7 @@ service cloud.firestore {
         && (!('mediumRiskCount' in data) || (data.mediumRiskCount is int && data.mediumRiskCount >= 0 && data.mediumRiskCount <= 100))
         && (!('standardCount' in data) || (data.standardCount is int && data.standardCount >= 0 && data.standardCount <= 100))
         && (!('mimeType' in data) || (data.mimeType is string && data.mimeType.size() <= 120))
-        && (!('fileSizeBytes' in data) || (data.fileSizeBytes is int && data.fileSizeBytes >= 0 && data.fileSizeBytes <= 50000000))
+        && (!('fileSizeBytes' in data) || (data.fileSizeBytes is int && data.fileSizeBytes >= 0 && data.fileSizeBytes <= 15000000))
         && (!('effectiveDate' in data) || (data.effectiveDate is string && data.effectiveDate.size() <= 160))
         && (!('parties' in data) || (data.parties is list && data.parties.size() <= 15 && (data.parties.size() == 0 || isValidPartyItem(data.parties[0]))))
         && (!('deadlines' in data) || (data.deadlines is list && data.deadlines.size() <= 15 && (data.deadlines.size() == 0 || isValidDeadlineItem(data.deadlines[0]))))

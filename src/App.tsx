@@ -13,7 +13,14 @@ import {
 } from 'firebase/auth';
 import { collection, limit, onSnapshot, query, where } from 'firebase/firestore';
 import { AlertCircle, Menu, RefreshCw, Scale, Search } from 'lucide-react';
-import { auth, db, handleFirestoreError, OperationType } from './lib/firebase';
+import {
+  auth,
+  db,
+  handleFirestoreError,
+  isFirebaseConfigured,
+  missingFirebaseEnvVars,
+  OperationType,
+} from './lib/firebase';
 import { acceptDisclaimerRecord, ensureUserProfile } from './lib/workspaceData';
 import {
   ActivityEvent,
@@ -34,6 +41,7 @@ import { StatuteExplorerModule } from './components/StatuteExplorerModule';
 import { LegalDrafterModule } from './components/LegalDrafterModule';
 import { LegalDisclaimerModal } from './components/LegalDisclaimerModal';
 import { CommandPalette } from './components/CommandPalette';
+import { ToastProvider, useToast } from './components/ToastProvider';
 
 const MODULE_LABELS: Record<ModuleId, string> = {
   dashboard: 'Dashboard',
@@ -55,6 +63,7 @@ function sortByTimestampDesc<T extends { createdAt?: { toMillis?: () => number }
 }
 
 function WorkspaceApp() {
+  const toast = useToast();
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [activeModule, setActiveModule] = useState<ModuleId>('dashboard');
@@ -90,6 +99,7 @@ function WorkspaceApp() {
   }, []);
 
   useEffect(() => {
+    if (!isFirebaseConfigured || !auth) return;
     const unsub = onAuthStateChanged(auth, (nextUser) => {
       setUser(nextUser);
       setAuthReady(true);
@@ -141,7 +151,7 @@ function WorkspaceApp() {
   }, [authReady, uid, emailVerified, user]);
 
   useEffect(() => {
-    if (!authReady || !uid) return;
+    if (!isFirebaseConfigured || !db || !authReady || !uid) return;
     setDataLoading(true);
     let settled = 0;
     const markSettled = () => {
@@ -258,10 +268,12 @@ function WorkspaceApp() {
     if (!uid) return;
     await acceptDisclaimerRecord(uid);
     setDisclaimerAccepted(true);
+    toast.success('Terms acknowledged. Welcome to LexCore AI.');
   };
 
   const handleSignOut = async () => {
     await signOut(auth);
+    toast.info('Signed out of LexCore AI.');
   };
 
   const handleResendVerification = async () => {
@@ -269,10 +281,11 @@ function WorkspaceApp() {
     try {
       await sendEmailVerification(auth.currentUser);
       setVerificationNotice('Verification email sent. Check your inbox and spam folder.');
+      toast.success('Verification email sent.');
     } catch (err) {
-      setVerificationNotice(
-        err instanceof Error ? err.message : 'Unable to send verification email right now.'
-      );
+      const msg = err instanceof Error ? err.message : 'Unable to send verification email right now.';
+      setVerificationNotice(msg);
+      toast.error(msg);
     }
   };
 
@@ -282,17 +295,78 @@ function WorkspaceApp() {
     try {
       await reload(auth.currentUser);
       setUser({ ...auth.currentUser } as User);
+      const verified = auth.currentUser.emailVerified;
       setVerificationNotice(
-        auth.currentUser.emailVerified
+        verified
           ? 'Email verified! Your workspace is now unlocked for saving.'
           : 'Not verified yet. Please click the link in your email first.'
       );
+      if (verified) {
+        toast.success('Email verified. Saving is now unlocked.');
+      } else {
+        toast.info('Email not verified yet. Check your inbox.');
+      }
     } catch {
       setVerificationNotice('Unable to refresh verification status right now.');
+      toast.error('Unable to refresh verification status.');
     } finally {
       setRefreshingVerification(false);
     }
   };
+
+  if (!isFirebaseConfigured) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 px-6 py-12">
+        <div className="max-w-xl w-full bg-white border border-zinc-200 rounded-xl p-8 space-y-5">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-center text-amber-400 shrink-0">
+              <Scale className="w-5 h-5" />
+            </div>
+            <div>
+              <h1 className="font-display text-xl font-semibold text-slate-900">
+                Environment setup required
+              </h1>
+              <p className="text-xs text-zinc-500">
+                LexCore AI could not detect required Firebase configuration values
+              </p>
+            </div>
+          </div>
+          <p className="text-sm text-zinc-600 leading-relaxed">
+            Copy <code className="font-mono text-xs bg-zinc-100 border border-zinc-200 px-1.5 py-0.5 rounded">.env.example</code> to{' '}
+            <code className="font-mono text-xs bg-zinc-100 border border-zinc-200 px-1.5 py-0.5 rounded">.env.local</code> and populate the missing client environment variables below before restarting the app.
+          </p>
+          <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-4 space-y-2">
+            <p className="text-xs font-semibold text-amber-950">
+              Missing environment variables ({missingFirebaseEnvVars.length})
+            </p>
+            <ul className="space-y-1">
+              {missingFirebaseEnvVars.map((envKey) => (
+                <li
+                  key={envKey}
+                  className="font-mono text-xs text-amber-900"
+                >
+                  {envKey}
+                </li>
+              ))}
+            </ul>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <span className="text-[11px] text-zinc-500">
+              Server-side AI features also require <code className="font-mono">GEMINI_API_KEY</code>.
+            </span>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 transition-colors cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Reload Workspace
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   if (!authReady) {
     return (
@@ -325,14 +399,14 @@ function WorkspaceApp() {
 
       <div className="flex-1 flex flex-col min-w-0">
         {/* Persistent Non-Intrusive Legal Disclaimer Banner */}
-        <div className="w-full bg-slate-900 text-amber-200/95 border-b border-slate-800 px-4 py-1.5 text-center shrink-0">
+        <div className="print:hidden w-full bg-slate-900 text-amber-200/95 border-b border-slate-800 px-4 py-1.5 text-center shrink-0">
           <p className="text-[11px] sm:text-xs tracking-wide">
             Informational purposes only. Not a substitute for a qualified Advocate.
           </p>
         </div>
 
         {/* Workspace Top Header (3-zone contract) */}
-        <header className="h-14 bg-white border-b border-zinc-200 px-4 sm:px-6 flex items-center justify-between gap-4 shrink-0">
+        <header className="print:hidden h-14 bg-white border-b border-zinc-200 px-4 sm:px-6 flex items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -343,9 +417,9 @@ function WorkspaceApp() {
               <Menu className="w-5 h-5" />
             </button>
             <div className="flex items-center gap-2 text-xs text-zinc-500 whitespace-nowrap truncate">
-              <span className="font-medium text-slate-900">LexCore AI</span>
+              <span className="font-display text-sm font-semibold text-slate-900">LexCore AI</span>
               <span aria-hidden="true">/</span>
-              <span className="truncate">{MODULE_LABELS[activeModule]}</span>
+              <span className="truncate font-medium text-zinc-600">{MODULE_LABELS[activeModule]}</span>
             </div>
           </div>
 
@@ -372,7 +446,7 @@ function WorkspaceApp() {
 
         {/* Email Verification Notice (for newly registered Email/Password accounts) */}
         {!emailVerified && (
-          <div className="bg-amber-50 border-b border-amber-200 px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950">
+          <div className="print:hidden bg-amber-50 border-b border-amber-200 px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950">
             <div className="flex items-center gap-2 min-w-0">
               <AlertCircle className="w-4 h-4 text-amber-700 shrink-0" />
               <span>
@@ -402,57 +476,63 @@ function WorkspaceApp() {
         )}
 
         {/* Active Module Viewport */}
-        <main className="flex-1 overflow-y-auto px-4 sm:px-6 lg:px-8 py-6">
-          <div className="max-w-7xl mx-auto">
-            {activeModule === 'dashboard' && (
-              <DashboardModule
-                documents={documents}
-                chatSessions={chatSessions}
-                drafts={drafts}
-                bookmarks={bookmarks}
-                activities={activities}
-                loading={dataLoading}
-                onNavigate={handleNavigate}
-              />
-            )}
-            {activeModule === 'chat' && (
-              <LegalChatModule
-                uid={uid}
-                emailVerified={emailVerified}
-                sessions={chatSessions}
-                documents={documents}
-                initialSessionId={targetItemId}
-              />
-            )}
-            {activeModule === 'analyzer' && (
-              <DocumentAnalyzerModule
-                uid={uid}
-                emailVerified={emailVerified}
-                documents={documents}
-                initialDocId={targetItemId}
-              />
-            )}
-            {activeModule === 'statutes' && (
-              <StatuteExplorerModule
-                uid={uid}
-                emailVerified={emailVerified}
-                bookmarks={bookmarks}
-                initialTarget={statuteJumpTarget}
-              />
-            )}
-            {activeModule === 'drafter' && (
-              <LegalDrafterModule
-                uid={uid}
-                emailVerified={emailVerified}
-                drafts={drafts}
-                initialDraftId={targetItemId}
-              />
-            )}
-          </div>
+        <main className="print-reset flex-1 overflow-y-auto px-4 sm:px-6 lg:px-8 py-6">
+          <ErrorBoundary
+            key={activeModule}
+            scope={MODULE_LABELS[activeModule]}
+            onReset={() => setActiveModule('dashboard')}
+          >
+            <div className="view-enter max-w-7xl mx-auto print-reset">
+              {activeModule === 'dashboard' && (
+                <DashboardModule
+                  documents={documents}
+                  chatSessions={chatSessions}
+                  drafts={drafts}
+                  bookmarks={bookmarks}
+                  activities={activities}
+                  loading={dataLoading}
+                  onNavigate={handleNavigate}
+                />
+              )}
+              {activeModule === 'chat' && (
+                <LegalChatModule
+                  uid={uid}
+                  emailVerified={emailVerified}
+                  sessions={chatSessions}
+                  documents={documents}
+                  initialSessionId={targetItemId}
+                />
+              )}
+              {activeModule === 'analyzer' && (
+                <DocumentAnalyzerModule
+                  uid={uid}
+                  emailVerified={emailVerified}
+                  documents={documents}
+                  initialDocId={targetItemId}
+                />
+              )}
+              {activeModule === 'statutes' && (
+                <StatuteExplorerModule
+                  uid={uid}
+                  emailVerified={emailVerified}
+                  bookmarks={bookmarks}
+                  initialTarget={statuteJumpTarget}
+                />
+              )}
+              {activeModule === 'drafter' && (
+                <LegalDrafterModule
+                  uid={uid}
+                  emailVerified={emailVerified}
+                  drafts={drafts}
+                  initialDraftId={targetItemId}
+                />
+              )}
+            </div>
+          </ErrorBoundary>
         </main>
 
         {/* Quiet Footer Disclaimer */}
-        <footer className="border-t border-zinc-200 bg-white px-4 sm:px-6 py-2.5 flex flex-col sm:flex-row items-center justify-between gap-2 text-[11px] text-zinc-500 shrink-0">
+        <footer className="print:hidden border-t border-zinc-200 bg-white px-4 sm:px-6 py-2.5 flex flex-col sm:flex-row items-center justify-between gap-2 text-[11px] text-zinc-500 shrink-0">
           <span>LexCore AI · Indian Law Workspace</span>
           <span>Informational purposes only. Not a substitute for a qualified Advocate.</span>
         </footer>
@@ -484,7 +564,9 @@ function WorkspaceApp() {
 export default function App() {
   return (
     <ErrorBoundary>
-      <WorkspaceApp />
+      <ToastProvider>
+        <WorkspaceApp />
+      </ToastProvider>
     </ErrorBoundary>
   );
 }

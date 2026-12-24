@@ -26,6 +26,7 @@ import {
   X,
 } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { postJsonWithTimeout } from '../lib/apiClient';
 import {
   addChatMessageRecord,
   createChatSessionRecord,
@@ -35,6 +36,9 @@ import {
   renameChatSessionRecord,
 } from '../lib/workspaceData';
 import { AnalyzedDocument, ChatMessage, ChatSession } from '../types/legal';
+import { useToast } from './ToastProvider';
+import { EmptyState } from './EmptyState';
+import { ChatMessagesSkeleton } from './Skeletons';
 
 interface LegalChatModuleProps {
   uid: string;
@@ -95,6 +99,7 @@ export function LegalChatModule({
   documents,
   initialSessionId,
 }: LegalChatModuleProps) {
+  const toast = useToast();
   const [selectedSessionId, setSelectedSessionId] = useState<string>(() => {
     if (initialSessionId && sessions.some((s) => s.id === initialSessionId)) {
       return initialSessionId;
@@ -121,6 +126,7 @@ export function LegalChatModule({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [messagesLoading, setMessagesLoading] = useState(false);
   const [inputText, setInputText] = useState('');
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
@@ -156,8 +162,9 @@ export function LegalChatModule({
       setTimeout(() => {
         setCopiedMsgId((prev) => (prev === msgId ? null : prev));
       }, 1800);
+      toast.success('Response copied to clipboard.');
     } catch {
-      // Clipboard unavailable in restricted browser context
+      toast.error('Clipboard unavailable in this browser.');
     }
   };
 
@@ -203,8 +210,10 @@ export function LegalChatModule({
   useEffect(() => {
     if (!uid || !selectedSessionId || !selectedSessionExists) {
       setMessages([]);
+      setMessagesLoading(false);
       return;
     }
+    setMessagesLoading(true);
     const path = `chatSessions/${selectedSessionId}/messages`;
     const q = query(
       collection(db, path),
@@ -225,8 +234,10 @@ export function LegalChatModule({
               (b.createdAt?.toMillis() ?? Date.now())
           );
         setMessages(items);
+        setMessagesLoading(false);
       },
       (err) => {
+        setMessagesLoading(false);
         handleFirestoreError(err, OperationType.LIST, path);
       }
     );
@@ -279,8 +290,11 @@ export function LegalChatModule({
         practiceArea: session.practiceArea,
       });
       setRenamingId(null);
+      toast.success('Session renamed.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to rename session.');
+      const msg = err instanceof Error ? err.message : 'Unable to rename session.';
+      setError(msg);
+      toast.error(msg);
     }
   };
 
@@ -299,12 +313,15 @@ export function LegalChatModule({
     }
     try {
       await deleteChatSessionRecord(sessionId, uid);
+      toast.info('Chat session deleted.');
     } catch (err) {
       if (wasSelected) {
         setSelectedSessionId(sessionId);
         setIsComposingNew(false);
       }
-      setError(err instanceof Error ? err.message : 'Failed to delete session.');
+      const msg = err instanceof Error ? err.message : 'Failed to delete session.';
+      setError(msg);
+      toast.error(msg);
     }
   };
 
@@ -362,10 +379,12 @@ export function LegalChatModule({
         nextMessageCount: currentCount + 1,
       });
 
-      const response = await fetch('/api/legal/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const data = await postJsonWithTimeout<{
+        answer?: string;
+        citations?: string[];
+      }>(
+        '/api/legal/chat',
+        {
           messages: historyPayload,
           practiceArea: sessionArea,
           mode,
@@ -385,18 +404,9 @@ export function LegalChatModule({
                 sourceExcerpt: attachedDoc.sourceExcerpt,
               }
             : null,
-        }),
-      });
-
-      const data = (await response.json()) as {
-        answer?: string;
-        citations?: string[];
-        error?: string;
-      };
-
-      if (!response.ok) {
-        throw new Error(data.error || 'Unable to reach Legal AI service.');
-      }
+        },
+        { timeoutMs: 70_000 }
+      );
 
       await addChatMessageRecord({
         ownerId: uid,
@@ -407,7 +417,9 @@ export function LegalChatModule({
         nextMessageCount: currentCount + 2,
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to send legal query.');
+      const msg = err instanceof Error ? err.message : 'Unable to send legal query.';
+      setError(msg);
+      toast.error(msg);
     } finally {
       setSending(false);
     }
@@ -435,9 +447,12 @@ export function LegalChatModule({
       </div>
 
       {sessions.length === 0 ? (
-        <div className="p-5 text-xs text-zinc-500 leading-relaxed">
-          Your legal consultations are saved automatically. Create a session by asking any question.
-        </div>
+        <EmptyState
+          compact
+          icon={MessageSquarePlus}
+          title="No saved consultations"
+          description="Ask any Indian law question to start a session saved to your account."
+        />
       ) : (
         <div className="flex-1 overflow-y-auto divide-y divide-zinc-100">
           {sessions.map((s) => {
@@ -570,8 +585,10 @@ export function LegalChatModule({
       {/* Top Bar: Title + Mode Toggle + Search Verification + Practice Area + New Session */}
       <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 pb-4 border-b border-zinc-200 shrink-0">
         <div>
-          <h1 className="font-display text-2xl font-semibold text-slate-900">Legal AI Chat</h1>
-          <p className="text-xs text-zinc-500 mt-0.5">
+          <h1 className="font-display text-2xl sm:text-3xl font-semibold text-slate-900">
+            Legal AI Chat
+          </h1>
+          <p className="text-xs text-zinc-500 mt-1">
             {mode === 'citizen'
               ? 'Citizen Mode: plain-English explanations and step-by-step next actions.'
               : 'Advocate / Student Mode: formal statutory citations across BNS/BNSS/BSA & legacy codes.'}
@@ -710,7 +727,9 @@ export function LegalChatModule({
             </div>
           )}
           <div ref={scrollRef} className="flex-1 overflow-y-auto px-5 py-5 space-y-5">
-            {messages.length === 0 ? (
+            {messagesLoading && messages.length === 0 ? (
+              <ChatMessagesSkeleton />
+            ) : messages.length === 0 ? (
               <div className="max-w-2xl mx-auto py-6">
                 <p className="text-xs font-mono text-amber-800 mb-1.5">
                   {mode === 'citizen' ? 'Citizen Mode Active' : 'Advocate / Student Mode Active'}
@@ -949,6 +968,11 @@ export function LegalChatModule({
                               onClick={() => {
                                 setAttachedDocId(selected ? '' : docItem.id);
                                 setAttachMenuOpen(false);
+                                toast.info(
+                                  selected
+                                    ? 'Detached document context.'
+                                    : `Attached “${docItem.title}” as chat context.`
+                                );
                               }}
                               className={`w-full text-left px-3.5 py-2.5 hover:bg-zinc-50 transition-colors cursor-pointer flex items-start justify-between gap-2 ${
                                 selected ? 'bg-amber-50/60' : ''

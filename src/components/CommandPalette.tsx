@@ -254,7 +254,7 @@ export function CommandPalette({
       role="dialog"
       aria-modal="true"
       aria-label="Global workspace search"
-      className="fixed inset-0 z-[65] flex items-start justify-center pt-[10vh] px-3 sm:px-4 bg-slate-950/60 backdrop-blur-[1px]"
+      className="print:hidden fixed inset-0 z-[65] flex items-start justify-center pt-[10vh] px-3 sm:px-4 bg-slate-950/60 backdrop-blur-[1px]"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}

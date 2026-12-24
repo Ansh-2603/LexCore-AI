@@ -16,6 +16,12 @@ import {
   StatuteBookmark,
 } from '../types/legal';
 import { formatTimestamp } from '../lib/workspaceData';
+import { EmptyState } from './EmptyState';
+import {
+  DashboardAlertSkeleton,
+  DashboardTableSkeleton,
+  KpiSkeleton,
+} from './Skeletons';
 
 interface DashboardModuleProps {
   documents: AnalyzedDocument[];
@@ -135,52 +141,59 @@ export function DashboardModule({
 
       {/* Real-time KPI Strip (single elevation, flat hairline borders) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white border border-zinc-200 rounded-xl p-5">
-          <p className="text-xs font-medium text-zinc-500">Total documents analyzed</p>
-          <p className="mt-3 font-display text-3xl font-semibold text-slate-900 tabular-nums">
-            {loading ? '—' : totalDocuments}
-          </p>
-          <p className="mt-1.5 text-xs text-zinc-500">
-            {loading
-              ? 'Loading workspace records…'
-              : `${documents.filter((d) => d.overallRisk === 'High').length} rated high risk overall`}
-          </p>
-        </div>
+        {loading ? (
+          <>
+            <KpiSkeleton />
+            <KpiSkeleton />
+            <KpiSkeleton />
+            <KpiSkeleton />
+          </>
+        ) : (
+          <>
+            <div className="bg-white border border-zinc-200 hover:border-zinc-300 transition-colors rounded-xl p-5">
+              <p className="text-xs font-medium text-zinc-500">Total documents analyzed</p>
+              <p className="mt-3 font-display text-3xl font-semibold text-slate-900 tabular-nums">
+                {totalDocuments}
+              </p>
+              <p className="mt-1.5 text-xs text-zinc-500">
+                {documents.filter((d) => d.overallRisk === 'High').length} rated high risk overall
+              </p>
+            </div>
 
-        <div className="bg-white border border-zinc-200 rounded-xl p-5">
-          <p className="text-xs font-medium text-zinc-500">Active chat sessions</p>
-          <p className="mt-3 font-display text-3xl font-semibold text-slate-900 tabular-nums">
-            {loading ? '—' : activeSessions}
-          </p>
-          <p className="mt-1.5 text-xs text-zinc-500">
-            {loading ? 'Loading threads…' : `${chatSessions.length} total research threads`}
-          </p>
-        </div>
+            <div className="bg-white border border-zinc-200 hover:border-zinc-300 transition-colors rounded-xl p-5">
+              <p className="text-xs font-medium text-zinc-500">Active chat sessions</p>
+              <p className="mt-3 font-display text-3xl font-semibold text-slate-900 tabular-nums">
+                {activeSessions}
+              </p>
+              <p className="mt-1.5 text-xs text-zinc-500">
+                {chatSessions.length} total research threads
+              </p>
+            </div>
 
-        <div className="bg-white border border-amber-200 bg-amber-50/35 rounded-xl p-5">
-          <div className="flex items-center justify-between gap-2">
-            <p className="text-xs font-medium text-amber-900">High-risk clauses flagged</p>
-            <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
-          </div>
-          <p className="mt-3 font-display text-3xl font-semibold text-slate-900 tabular-nums">
-            {loading ? '—' : totalHighRiskClauses}
-          </p>
-          <p className="mt-1.5 text-xs text-amber-900/80">
-            {loading ? 'Scanning clause totals…' : 'Across all saved contract reviews'}
-          </p>
-        </div>
+            <div className="border border-amber-200 bg-amber-50/35 hover:border-amber-300 transition-colors rounded-xl p-5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-medium text-amber-900">High-risk clauses flagged</p>
+                <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+              </div>
+              <p className="mt-3 font-display text-3xl font-semibold text-slate-900 tabular-nums">
+                {totalHighRiskClauses}
+              </p>
+              <p className="mt-1.5 text-xs text-amber-900/80">
+                Across all saved contract reviews
+              </p>
+            </div>
 
-        <div className="bg-white border border-zinc-200 rounded-xl p-5">
-          <p className="text-xs font-medium text-zinc-500">Drafts & saved statutes</p>
-          <p className="mt-3 font-display text-3xl font-semibold text-slate-900 tabular-nums">
-            {loading ? '—' : drafts.length + bookmarks.length}
-          </p>
-          <p className="mt-1.5 text-xs text-zinc-500">
-            {loading
-              ? 'Loading library…'
-              : `${drafts.length} drafts · ${bookmarks.length} bookmarked`}
-          </p>
-        </div>
+            <div className="bg-white border border-zinc-200 hover:border-zinc-300 transition-colors rounded-xl p-5">
+              <p className="text-xs font-medium text-zinc-500">Drafts &amp; saved statutes</p>
+              <p className="mt-3 font-display text-3xl font-semibold text-slate-900 tabular-nums">
+                {drafts.length + bookmarks.length}
+              </p>
+              <p className="mt-1.5 text-xs text-zinc-500">
+                {drafts.length} drafts · {bookmarks.length} bookmarked
+              </p>
+            </div>
+          </>
+        )}
       </div>
 
       {/* Main Content Split: Recent Activity Table + High-Risk Watchlist */}
@@ -227,41 +240,21 @@ export function DashboardModule({
           </div>
 
           {loading ? (
-            <div className="p-6 space-y-3">
-              {[0, 1, 2, 3].map((row) => (
-                <div key={row} className="h-10 bg-zinc-100 rounded-md animate-pulse" />
-              ))}
-            </div>
+            <DashboardTableSkeleton />
           ) : filteredActivities.length === 0 ? (
-            <div className="px-6 py-14 text-center">
-              <FileSearch className="w-8 h-8 text-zinc-300 mx-auto mb-3" />
-              <h3 className="text-sm font-semibold text-slate-900">
-                {activities.length === 0 ? 'No workspace activity yet' : 'No matching records'}
-              </h3>
-              <p className="mt-1 text-xs text-zinc-500 max-w-sm mx-auto">
-                {activities.length === 0
-                  ? 'Upload an agreement for Indian law risk review or start a Legal AI Chat session to populate your chambers log.'
-                  : 'Try clearing your search term or switching the activity filter.'}
-              </p>
-              {activities.length === 0 && (
-                <div className="mt-5 flex items-center justify-center gap-3">
-                  <button
-                    type="button"
-                    onClick={() => onNavigate('analyzer')}
-                    className="px-3.5 py-2 text-xs font-medium rounded-lg border border-zinc-300 text-slate-900 hover:bg-zinc-50 cursor-pointer"
-                  >
-                    Analyze a document
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onNavigate('chat')}
-                    className="px-3.5 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 cursor-pointer"
-                  >
-                    Start legal query
-                  </button>
-                </div>
-              )}
-            </div>
+            <EmptyState
+              icon={FileSearch}
+              title={activities.length === 0 ? 'No workspace activity yet' : 'No matching records'}
+              description={
+                activities.length === 0
+                  ? 'Upload an agreement for Indian law review or start a Legal AI Chat session to populate your log.'
+                  : 'Try clearing your search term or switching the activity filter.'
+              }
+              ctaLabel={activities.length === 0 ? 'Start legal query' : undefined}
+              onCta={activities.length === 0 ? () => onNavigate('chat') : undefined}
+              secondaryLabel={activities.length === 0 ? 'Analyze a document' : undefined}
+              onSecondary={activities.length === 0 ? () => onNavigate('analyzer') : undefined}
+            />
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse">
@@ -318,19 +311,16 @@ export function DashboardModule({
           </div>
 
           {loading ? (
-            <div className="p-5 space-y-3">
-              {[0, 1, 2].map((i) => (
-                <div key={i} className="h-14 bg-zinc-100 rounded-md animate-pulse" />
-              ))}
-            </div>
+            <DashboardAlertSkeleton />
           ) : highRiskDocs.length === 0 ? (
-            <div className="p-6 text-center">
-              <p className="text-xs font-medium text-slate-700">No high-risk alerts flagged</p>
-              <p className="text-xs text-zinc-500 mt-1">
-                Contracts with Section 27 restraints, unilateral arbitration, or indemnity traps
-                will appear here after analysis.
-              </p>
-            </div>
+            <EmptyState
+              compact
+              icon={AlertTriangle}
+              title="No high-risk alerts flagged"
+              description="Contracts with Section 27 restraints, unilateral arbitration, or uncapped indemnity will surface here."
+              ctaLabel="Upload a contract"
+              onCta={() => onNavigate('analyzer')}
+            />
           ) : (
             <ul className="divide-y divide-zinc-100">
               {highRiskDocs.map((docItem) => (

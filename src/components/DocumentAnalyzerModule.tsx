@@ -10,6 +10,7 @@ import {
   FileText,
   History,
   Loader2,
+  Printer,
   ShieldAlert,
   Trash2,
   Upload,
@@ -21,6 +22,10 @@ import {
   saveAnalyzedDocumentRecord,
 } from '../lib/workspaceData';
 import { exportAnalysisPdf } from '../lib/exportAnalysisPdf';
+import { postJsonWithTimeout } from '../lib/apiClient';
+import { useToast } from './ToastProvider';
+import { EmptyState } from './EmptyState';
+import { AnalysisReportSkeleton } from './Skeletons';
 import {
   AnalyzedDocument,
   CriticalDeadline,
@@ -91,12 +96,20 @@ function formatBytes(bytes?: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+const ANALYSIS_STEPS = [
+  'Reading document',
+  'Extracting clauses',
+  'Checking Indian statutory compliance',
+  'Generating redlines',
+];
+
 export function DocumentAnalyzerModule({
   uid,
   emailVerified,
   documents,
   initialDocId,
 }: DocumentAnalyzerModuleProps) {
+  const toast = useToast();
   const [selectedDocId, setSelectedDocId] = useState<string>(initialDocId || documents[0]?.id || '');
   const [viewMode, setViewMode] = useState<'new' | 'detail'>(
     initialDocId || documents.length > 0 ? 'detail' : 'new'
@@ -115,6 +128,7 @@ export function DocumentAnalyzerModule({
     previewUrl: string;
   } | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
+  const [analysisStep, setAnalysisStep] = useState(0);
   const [error, setError] = useState('');
 
   // Split-screen interactive analysis state
@@ -173,7 +187,10 @@ export function DocumentAnalyzerModule({
   const processSelectedFile = (file: File) => {
     setError('');
     if (file.size > 12 * 1024 * 1024) {
-      setError('Please upload a file smaller than 12 MB.');
+      const msg = `File "${file.name}" (${formatBytes(file.size)}) exceeds the 12 MB limit. Please compress or split the document before uploading.`;
+      setError(msg);
+      toast.error('File exceeds the 12 MB upload limit.');
+      if (fileInputRef.current) fileInputRef.current.value = '';
       return;
     }
 
@@ -183,10 +200,13 @@ export function DocumentAnalyzerModule({
       lower.endsWith('.docx') ||
       file.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
     const isPdf = lower.endsWith('.pdf') || file.type === 'application/pdf';
-    const isImage = file.type.startsWith('image/');
+    const isImage = ['image/png', 'image/jpeg', 'image/webp'].includes(file.type.toLowerCase());
 
     if (!isTxt && !isDocx && !isPdf && !isImage) {
-      setError('Supported formats: PDF, scanned images (PNG, JPG, WEBP), DOCX, TXT, or Markdown.');
+      const msg = 'Unsupported format. Please upload PDF, PNG, JPG, WEBP, DOCX, TXT, or Markdown.';
+      setError(msg);
+      toast.error('Unsupported file format.');
+      if (fileInputRef.current) fileInputRef.current.value = '';
       return;
     }
 
@@ -251,37 +271,45 @@ export function DocumentAnalyzerModule({
     if (reattachInputRef.current) reattachInputRef.current.value = '';
   };
 
+  useEffect(() => {
+    if (!analyzing) {
+      setAnalysisStep(0);
+      return;
+    }
+    setAnalysisStep(0);
+    const t1 = window.setTimeout(() => setAnalysisStep(1), 1600);
+    const t2 = window.setTimeout(() => setAnalysisStep(2), 4200);
+    const t3 = window.setTimeout(() => setAnalysisStep(3), 7500);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+      window.clearTimeout(t3);
+    };
+  }, [analyzing]);
+
   const handleAnalyze = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     if (!emailVerified) {
-      setError('Please verify your email address before saving analyzed documents.');
+      const msg = 'Please verify your email address before saving analyzed documents.';
+      setError(msg);
+      toast.error(msg);
       return;
     }
 
     const hasText = textContent.trim().length >= 30;
     const hasBinary = Boolean(uploadedFile?.base64Data);
     if (!hasText && !hasBinary) {
-      setError('Upload a PDF, scanned image, or DOCX file, or paste at least a short clause excerpt.');
+      const msg = 'Upload a PDF, scanned image, or DOCX file, or paste at least a short clause excerpt.';
+      setError(msg);
+      toast.info(msg);
       return;
     }
 
     setAnalyzing(true);
     try {
       const pendingFile = uploadedFile;
-      const res = await fetch('/api/legal/analyze', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          fileName: pendingFile?.name || 'Pasted Legal Document.txt',
-          textContent: hasBinary ? undefined : textContent,
-          base64Data: hasBinary ? pendingFile?.base64Data : undefined,
-          mimeType: hasBinary ? pendingFile?.mimeType : undefined,
-          jurisdiction,
-        }),
-      });
-
-      const data = (await res.json()) as {
+      const data = await postJsonWithTimeout<{
         title?: string;
         docType?: string;
         jurisdiction?: string;
@@ -296,12 +324,17 @@ export function DocumentAnalyzerModule({
         flaggedClauses?: FlaggedClause[];
         missingProtections?: MissingProtection[];
         extractedPreviewText?: string;
-        error?: string;
-      };
-
-      if (!res.ok) {
-        throw new Error(data.error || 'Document analysis failed.');
-      }
+      }>(
+        '/api/legal/analyze',
+        {
+          fileName: pendingFile?.name || 'Pasted Legal Document.txt',
+          textContent: hasBinary ? undefined : textContent,
+          base64Data: hasBinary ? pendingFile?.base64Data : undefined,
+          mimeType: hasBinary ? pendingFile?.mimeType : undefined,
+          jurisdiction,
+        },
+        { timeoutMs: 100_000 }
+      );
 
       const excerptText = data.extractedPreviewText || textContent.slice(0, 7800) || '';
       const savedId = await saveAnalyzedDocumentRecord({
@@ -354,8 +387,11 @@ export function DocumentAnalyzerModule({
       setTextContent('');
       setUploadedFile(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
+      toast.success('Document analyzed and saved to your workspace.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to analyze document.');
+      const msg = err instanceof Error ? err.message : 'Unable to analyze document.';
+      setError(msg);
+      toast.error(msg);
     } finally {
       setAnalyzing(false);
     }
@@ -371,8 +407,11 @@ export function DocumentAnalyzerModule({
         setSelectedDocId(rest[0]?.id || '');
         if (rest.length === 0) setViewMode('new');
       }
+      toast.info('Document review deleted.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not delete document record.');
+      const msg = err instanceof Error ? err.message : 'Could not delete document record.';
+      setError(msg);
+      toast.error(msg);
     }
   };
 
@@ -381,8 +420,20 @@ export function DocumentAnalyzerModule({
       await navigator.clipboard.writeText(text);
       setCopiedId(id);
       setTimeout(() => setCopiedId((curr) => (curr === id ? null : curr)), 1800);
+      toast.success('Clause redline copied to clipboard.');
     } catch {
-      setError('Unable to copy automatically. Select the text and copy manually.');
+      const msg = 'Unable to copy automatically. Select the text and copy manually.';
+      setError(msg);
+      toast.error(msg);
+    }
+  };
+
+  const handleExportPdf = (docItem: AnalyzedDocument) => {
+    try {
+      exportAnalysisPdf(docItem);
+      toast.success('PDF risk report exported.');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not export PDF report.');
     }
   };
 
@@ -499,10 +550,12 @@ export function DocumentAnalyzerModule({
   return (
     <div className="space-y-5">
       {/* Header Toolbar */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pb-4 border-b border-zinc-200">
+      <div className="print:hidden flex flex-col md:flex-row md:items-center justify-between gap-3 pb-4 border-b border-zinc-200">
         <div>
-          <h1 className="font-display text-2xl font-semibold text-slate-900">Document Analyzer</h1>
-          <p className="text-xs text-zinc-500 mt-0.5">
+          <h1 className="font-display text-2xl sm:text-3xl font-semibold text-slate-900">
+            Document Analyzer
+          </h1>
+          <p className="text-xs text-zinc-500 mt-1">
             Native multimodal review for PDFs, scanned images, and DOCX agreements under Indian law.
           </p>
         </div>
@@ -563,7 +616,16 @@ export function DocumentAnalyzerModule({
             <>
               <button
                 type="button"
-                onClick={() => exportAnalysisPdf(activeDoc)}
+                onClick={() => window.print()}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-zinc-300 bg-white text-slate-900 hover:bg-zinc-50 cursor-pointer whitespace-nowrap"
+              >
+                <Printer className="w-3.5 h-3.5 text-slate-600" />
+                <span>Print</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleExportPdf(activeDoc)}
                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-zinc-300 bg-white text-slate-900 hover:bg-zinc-50 cursor-pointer whitespace-nowrap"
               >
                 <Download className="w-3.5 h-3.5 text-amber-700" />
@@ -616,14 +678,59 @@ export function DocumentAnalyzerModule({
       </div>
 
       {error && (
-        <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+        <div className="print:hidden flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
           <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
           <span>{error}</span>
         </div>
       )}
 
-      {/* Upload Mode */}
-      {viewMode === 'new' || !activeDoc ? (
+      {/* Multi-step Analysis Progress & Shimmer Skeleton */}
+      {analyzing ? (
+        <div className="space-y-5">
+          <div className="bg-white border border-zinc-200 rounded-xl p-5 sm:p-6 space-y-4">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <p className="text-xs font-medium text-amber-800">Analyzing document</p>
+                <h2 className="font-display text-xl font-semibold text-slate-900 mt-0.5">
+                  {uploadedFile?.name || 'Legal Document Review'}
+                </h2>
+              </div>
+              <Loader2 className="w-5 h-5 animate-spin text-amber-700 shrink-0" />
+            </div>
+
+            <ol className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
+              {ANALYSIS_STEPS.map((label, idx) => {
+                const done = idx < analysisStep;
+                const current = idx === analysisStep;
+                return (
+                  <li
+                    key={label}
+                    className={`rounded-lg border px-3.5 py-2.5 flex items-center gap-2.5 text-xs transition-colors ${
+                      done
+                        ? 'border-emerald-200 bg-emerald-50/70 text-emerald-900'
+                        : current
+                          ? 'border-amber-300 bg-amber-50/70 text-slate-900 font-medium'
+                          : 'border-zinc-200 bg-zinc-50/60 text-zinc-400'
+                    }`}
+                  >
+                    {done ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                    ) : current ? (
+                      <Loader2 className="w-4 h-4 animate-spin text-amber-700 shrink-0" />
+                    ) : (
+                      <span className="w-4 h-4 rounded-full border border-zinc-300 text-[10px] font-mono flex items-center justify-center shrink-0">
+                        {idx + 1}
+                      </span>
+                    )}
+                    <span className="leading-snug">{label}</span>
+                  </li>
+                );
+              })}
+            </ol>
+          </div>
+          <AnalysisReportSkeleton />
+        </div>
+      ) : viewMode === 'new' || !activeDoc ? (
         <div className="space-y-6">
           <form
             onSubmit={handleAnalyze}
@@ -735,7 +842,10 @@ export function DocumentAnalyzerModule({
                 Drop a legal document here, or click to browse
               </p>
               <p className="mt-1 text-xs text-zinc-500">
-                PDF · Scanned PNG / JPG / WEBP · DOCX · TXT (max 12 MB)
+                Supported formats: PDF, PNG, JPG, WEBP, DOCX, TXT, MD · Maximum file size: 12 MB
+              </p>
+              <p className="mt-1 text-[11px] text-zinc-400">
+                Tip: For contracts larger than 12 MB, export only the executed clauses or compress scanned pages before uploading.
               </p>
             </div>
 
@@ -836,7 +946,21 @@ export function DocumentAnalyzerModule({
           </form>
 
           {/* Saved Reviews Grid below upload form */}
-          {documents.length > 0 && (
+          {documents.length === 0 ? (
+            <div className="max-w-4xl bg-white border border-zinc-200 rounded-xl">
+              <EmptyState
+                compact
+                icon={FileText}
+                title="No documents analyzed yet"
+                description="Upload a contract, lease, legal notice, or FIR above to generate a risk matrix and redline suggestions."
+                ctaLabel="Load sample commercial lease"
+                onCta={() => {
+                  setTextContent(SAMPLE_DOCUMENT_TEXT);
+                  toast.info('Sample commercial lease loaded. Click Run structured analysis.');
+                }}
+              />
+            </div>
+          ) : (
             <div className="max-w-4xl">
               <h3 className="text-xs font-semibold text-slate-900 mb-3">
                 Previously analyzed documents ({documents.length})
@@ -847,7 +971,7 @@ export function DocumentAnalyzerModule({
                   return (
                     <div
                       key={docItem.id}
-                      className="px-4 py-3 flex items-center justify-between gap-4 hover:bg-zinc-50/70"
+                      className="px-4 py-3 flex items-center justify-between gap-4 hover:bg-zinc-50/70 transition-colors"
                     >
                       <button
                         type="button"
@@ -875,7 +999,7 @@ export function DocumentAnalyzerModule({
                       <div className="flex items-center gap-2 shrink-0">
                         <button
                           type="button"
-                          onClick={() => exportAnalysisPdf(docItem)}
+                          onClick={() => handleExportPdf(docItem)}
                           className="text-xs font-medium text-slate-700 hover:text-amber-700 cursor-pointer"
                         >
                           PDF
@@ -898,14 +1022,32 @@ export function DocumentAnalyzerModule({
         </div>
       ) : (
         /* Split-Screen View: Document Preview (Left) + Interactive Analysis (Right) */
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          {/* Left: Document Preview */}
-          <div className="lg:col-span-5">{renderLeftPreview()}</div>
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start print:block">
+          {/* Print-Only LexCore AI Report Header */}
+          <div className="hidden print:block mb-5 pb-4 border-b-2 border-slate-900">
+            <div className="flex items-baseline justify-between gap-4">
+              <p className="font-display text-xl font-bold text-slate-900">LexCore AI</p>
+              <p className="text-[10px] font-mono text-amber-800">
+                Indian Law Document Risk Report
+              </p>
+            </div>
+            <p className="text-[10px] text-zinc-500 mt-1">
+              File: {activeDoc.fileName} · Jurisdiction: {activeDoc.jurisdiction} · Generated{' '}
+              {new Intl.DateTimeFormat('en-IN', {
+                day: '2-digit',
+                month: 'short',
+                year: 'numeric',
+              }).format(new Date())}
+            </p>
+          </div>
+
+          {/* Left: Document Preview (hidden in print) */}
+          <div className="lg:col-span-5 print:hidden">{renderLeftPreview()}</div>
 
           {/* Right: Structured Interactive Legal Analysis */}
-          <div className="lg:col-span-7 space-y-5">
+          <div className="lg:col-span-7 space-y-5 print:w-full">
             {/* Classification & Jurisdiction Card */}
-            <section className="bg-white border border-zinc-200 rounded-xl p-5 space-y-4">
+            <section className="print-card bg-white border border-zinc-200 rounded-xl p-5 space-y-4">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
                   <p className="text-xs text-zinc-500">
@@ -946,7 +1088,7 @@ export function DocumentAnalyzerModule({
             </section>
 
             {/* Report Section Switcher */}
-            <div className="flex flex-wrap items-center gap-1 p-1 bg-zinc-100 rounded-lg w-fit">
+            <div className="print:hidden flex flex-wrap items-center gap-1 p-1 bg-zinc-100 rounded-lg w-fit">
               {(
                 [
                   { id: 'all', label: 'All Sections' },
@@ -1219,6 +1361,13 @@ export function DocumentAnalyzerModule({
                 )}
               </section>
             )}
+
+            {/* Print-Only Legal Disclaimer Footer */}
+            <div className="hidden print:block mt-6 pt-3 border-t border-zinc-300 text-[10px] text-zinc-500 flex justify-between">
+              <p>
+                LexCore AI — Informational purposes only. Not a substitute for a qualified Advocate.
+              </p>
+            </div>
           </div>
         </div>
       )}

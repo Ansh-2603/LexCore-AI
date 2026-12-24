@@ -306,45 +306,47 @@ export function exportDraftAsPdf(params: {
   const pdf = new jsPDF({ unit: 'pt', format: 'a4' });
   const pageWidth = pdf.internal.pageSize.getWidth();
   const pageHeight = pdf.internal.pageSize.getHeight();
-  const margin = 48;
+  const margin = 54;
   const maxWidth = pageWidth - margin * 2;
-  let y = 52;
+  let y = 56;
 
   const ensureSpace = (needed: number) => {
-    if (y + needed > pageHeight - 54) {
+    if (y + needed > pageHeight - 58) {
       pdf.addPage();
-      y = 52;
+      y = 58;
     }
   };
 
-  // Top Header Band
-  pdf.setFillColor(15, 23, 42);
-  pdf.rect(0, 0, pageWidth, 40, 'F');
+  // Top Header Band (Page 1)
+  pdf.setFillColor(9, 14, 24);
+  pdf.rect(0, 0, pageWidth, 44, 'F');
+  pdf.setFillColor(201, 146, 43);
+  pdf.rect(0, 44, pageWidth, 2.5, 'F');
   pdf.setTextColor(251, 191, 36);
   pdf.setFont('helvetica', 'bold');
-  pdf.setFontSize(10);
-  pdf.text('LEXCORE AI', margin, 25);
+  pdf.setFontSize(9.5);
+  pdf.text('LEXCORE AI', margin, 27);
   pdf.setTextColor(226, 232, 240);
   pdf.setFont('helvetica', 'normal');
   pdf.setFontSize(8.5);
-  pdf.text('Indian Legal Draft', pageWidth - margin, 25, { align: 'right' });
+  pdf.text('Indian Legal Draft', pageWidth - margin, 27, { align: 'right' });
 
-  y = 66;
+  y = 74;
   pdf.setTextColor(15, 23, 42);
   pdf.setFont('times', 'bold');
-  pdf.setFontSize(16);
+  pdf.setFontSize(17);
   const titleLines = pdf.splitTextToSize(params.title || params.templateType, maxWidth);
   pdf.text(titleLines, margin, y);
-  y += titleLines.length * 19 + 4;
+  y += titleLines.length * 20 + 4;
 
   pdf.setFont('helvetica', 'normal');
-  pdf.setFontSize(9);
+  pdf.setFontSize(8.8);
   pdf.setTextColor(71, 85, 105);
   pdf.text(`${params.templateType}  ·  ${params.jurisdiction || 'India'}`, margin, y);
-  y += 10;
+  y += 12;
   pdf.setDrawColor(203, 213, 225);
   pdf.line(margin, y, pageWidth - margin, y);
-  y += 18;
+  y += 20;
 
   const lines = params.content.replace(/\r\n/g, '\n').split('\n');
   for (const rawLine of lines) {
@@ -397,53 +399,72 @@ export function exportDraftAsPdf(params: {
     if (/^[-*]\s+/.test(trimmed)) {
       const clean = `• ${stripMarkdownInline(trimmed.replace(/^[-*]\s+/, ''))}`;
       pdf.setFont('times', 'normal');
-      pdf.setFontSize(10.2);
+      pdf.setFontSize(10.3);
       pdf.setTextColor(30, 41, 59);
       const wrapped = pdf.splitTextToSize(clean, maxWidth - 14);
-      ensureSpace(wrapped.length * 13.5 + 4);
+      ensureSpace(wrapped.length * 14 + 4);
       pdf.text(wrapped, margin + 12, y);
-      y += wrapped.length * 13.5 + 4;
+      y += wrapped.length * 14 + 4;
       continue;
     }
 
     if (trimmed.startsWith('> ')) {
       const clean = stripMarkdownInline(trimmed.slice(2));
       pdf.setFont('times', 'italic');
-      pdf.setFontSize(9.5);
+      pdf.setFontSize(9.6);
       pdf.setTextColor(120, 53, 15);
       const wrapped = pdf.splitTextToSize(clean, maxWidth - 18);
-      ensureSpace(wrapped.length * 13 + 8);
+      ensureSpace(wrapped.length * 13.5 + 8);
       pdf.setDrawColor(180, 83, 9);
-      pdf.line(margin + 4, y - 8, margin + 4, y + wrapped.length * 13 - 8);
+      pdf.line(margin + 4, y - 8, margin + 4, y + wrapped.length * 13.5 - 8);
       pdf.text(wrapped, margin + 14, y);
-      y += wrapped.length * 13 + 6;
+      y += wrapped.length * 13.5 + 6;
       continue;
     }
 
     const clean = stripMarkdownInline(trimmed);
     pdf.setFont('times', 'normal');
-    pdf.setFontSize(10.2);
+    pdf.setFontSize(10.3);
     pdf.setTextColor(30, 41, 59);
     const wrapped = pdf.splitTextToSize(clean, maxWidth);
-    ensureSpace(wrapped.length * 13.5 + 5);
+    ensureSpace(wrapped.length * 14 + 5);
     pdf.text(wrapped, margin, y);
-    y += wrapped.length * 13.5 + 5;
+    y += wrapped.length * 14 + 5;
   }
 
   const pageCount = pdf.getNumberOfPages();
   for (let i = 1; i <= pageCount; i++) {
     pdf.setPage(i);
+    if (i > 1) {
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(7.5);
+      pdf.setTextColor(180, 83, 9);
+      pdf.text('LEXCORE AI', margin, 26);
+      pdf.setFont('helvetica', 'normal');
+      pdf.setTextColor(100, 116, 139);
+      pdf.text(
+        (params.title || params.templateType).slice(0, 68),
+        pageWidth - margin,
+        26,
+        { align: 'right' }
+      );
+      pdf.setDrawColor(226, 232, 240);
+      pdf.setLineWidth(0.5);
+      pdf.line(margin, 34, pageWidth - margin, 34);
+    }
+
     pdf.setDrawColor(226, 232, 240);
-    pdf.line(margin, pageHeight - 36, pageWidth - margin, pageHeight - 36);
+    pdf.setLineWidth(0.5);
+    pdf.line(margin, pageHeight - 38, pageWidth - margin, pageHeight - 38);
     pdf.setFont('helvetica', 'normal');
-    pdf.setFontSize(7.5);
+    pdf.setFontSize(7.6);
     pdf.setTextColor(100, 116, 139);
     pdf.text(
-      'Informational purposes only. Not a substitute for a qualified Advocate.',
+      'LexCore AI — Informational purposes only. Not a substitute for a qualified Advocate.',
       margin,
-      pageHeight - 23
+      pageHeight - 24
     );
-    pdf.text(`Page ${i} of ${pageCount}`, pageWidth - margin, pageHeight - 23, { align: 'right' });
+    pdf.text(`Page ${i} of ${pageCount}`, pageWidth - margin, pageHeight - 24, { align: 'right' });
   }
 
   pdf.save(`${slugifyFileName(params.title, 'lexcore-draft')}.pdf`);

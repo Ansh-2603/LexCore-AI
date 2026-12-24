@@ -37,7 +37,7 @@ export function LegalDisclaimerModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="legal-disclaimer-title"
-      className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-[2px]"
+      className="print:hidden fixed inset-0 z-[70] flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-[2px]"
     >
       <div className="w-full max-w-xl bg-white border border-zinc-200 rounded-2xl shadow-2xl overflow-hidden max-h-[92vh] flex flex-col">
         {/* Header */}
