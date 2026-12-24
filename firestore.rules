@@ -265,10 +265,10 @@ service cloud.firestore {
         allow get: if isValidId(sessionId)
           && isValidId(messageId)
           && isOwner(existing().ownerId)
+          && exists(/databases/$(database)/documents/chatSessions/$(sessionId))
           && get(/databases/$(database)/documents/chatSessions/$(sessionId)).data.ownerId == request.auth.uid;
         allow list: if isSignedIn()
-          && existing().ownerId == request.auth.uid
-          && get(/databases/$(database)/documents/chatSessions/$(sessionId)).data.ownerId == request.auth.uid;
+          && existing().ownerId == request.auth.uid;
         allow create: if isVerifiedUser()
           && isValidId(sessionId)
           && isValidId(messageId)
@@ -281,6 +281,7 @@ service cloud.firestore {
           && isValidId(sessionId)
           && isValidId(messageId)
           && isOwner(existing().ownerId)
+          && exists(/databases/$(database)/documents/chatSessions/$(sessionId))
           && get(/databases/$(database)/documents/chatSessions/$(sessionId)).data.ownerId == request.auth.uid;
       }
     }

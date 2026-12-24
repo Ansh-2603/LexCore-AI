@@ -4,10 +4,15 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
+  limit,
+  query,
   serverTimestamp,
   setDoc,
   Timestamp,
   updateDoc,
+  where,
+  writeBatch,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import {
@@ -163,9 +168,24 @@ export async function renameChatSessionRecord(params: {
   }
 }
 
-export async function deleteChatSessionRecord(sessionId: string): Promise<void> {
+export async function deleteChatSessionRecord(
+  sessionId: string,
+  ownerId: string
+): Promise<void> {
   const path = `chatSessions/${sessionId}`;
+  const messagesPath = `chatSessions/${sessionId}/messages`;
   try {
+    // Delete child messages while parent session still exists so relational rules pass
+    while (true) {
+      const snap = await getDocs(
+        query(collection(db, messagesPath), where('ownerId', '==', ownerId), limit(200))
+      );
+      if (snap.empty) break;
+      const batch = writeBatch(db);
+      snap.docs.forEach((docSnap) => batch.delete(docSnap.ref));
+      await batch.commit();
+      if (snap.size < 200) break;
+    }
     await deleteDoc(doc(db, path));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);

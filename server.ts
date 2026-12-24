@@ -29,9 +29,54 @@ function requireApiKey(res: Response): boolean {
   return true;
 }
 
-function formatAiError(error: unknown): { status: number; message: string } {
+function isRetryableQuotaOrTransient(error: unknown): boolean {
+  const raw = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  if (raw.includes('daily') || raw.includes('per day') || raw.includes('billing')) {
+    return false;
+  }
+  return (
+    raw.includes('429') ||
+    raw.includes('resource_exhausted') ||
+    raw.includes('rate limit') ||
+    raw.includes('too many requests') ||
+    raw.includes('503') ||
+    raw.includes('unavailable') ||
+    raw.includes('overloaded')
+  );
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function callWithRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      lastError = error;
+      if (attempt >= maxRetries || !isRetryableQuotaOrTransient(error)) {
+        throw error;
+      }
+      const raw = error instanceof Error ? error.message : String(error);
+      const retryMatch = raw.match(/retry[^\d]{0,16}(\d+(?:\.\d+)?)\s*s/i);
+      const suggestedMs = retryMatch ? Math.min(4000, Math.ceil(Number(retryMatch[1]) * 1000)) : 0;
+      const delayMs = suggestedMs || Math.min(3000, 1000 * Math.pow(2, attempt));
+      await sleep(delayMs);
+    }
+  }
+  throw lastError;
+}
+
+function formatAiError(
+  error: unknown,
+  context?: { usedSearchGrounding?: boolean }
+): { status: number; message: string } {
   const raw = error instanceof Error ? error.message : String(error);
   const lower = raw.toLowerCase();
+  console.error('[LexCore AI] Gemini error:', raw);
+
   if (lower.includes('api_key') || lower.includes('permission_denied') || lower.includes('403')) {
     return {
       status: 403,
@@ -40,10 +85,12 @@ function formatAiError(error: unknown): { status: number; message: string } {
     };
   }
   if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota')) {
+    const searchHint = context?.usedSearchGrounding
+      ? ' Try turning off "Verify citations" (web search grounding uses additional quota).'
+      : '';
     return {
       status: 429,
-      message:
-        'AI request quota has been reached for now. Please wait briefly or review your billing tier in Settings > Secrets.',
+      message: `AI request quota has been reached for now.${searchHint} Wait a moment and retry, or upgrade to a billing-enabled API key in Settings > Secrets.`,
     };
   }
   return {
@@ -172,6 +219,11 @@ ${missingText ? `\nMissing Protections:\n${missingText}` : ''}
 ${attachedDocument.sourceExcerpt ? `\nDocument Excerpt:\n${attachedDocument.sourceExcerpt.slice(0, 4500)}` : ''}`;
       }
 
+      const enableSearch = useSearchGrounding === true;
+      const groundingGuidance = enableSearch
+        ? 'Google Search grounding IS enabled for this request: verify recent/specific judgments using search results and cite only verified case names and links.'
+        : 'Google Search grounding is currently OFF for this request: rely only on established, well-known statutes and landmark principles you are certain of. If the user asks for a specific recent ruling or exact SCC/AIR citation you are not certain about, explicitly state that you cannot verify the exact citation right now and suggest turning on "Verify citations" or checking official SCC/AIR/court records.';
+
       const systemInstruction = `You are LexCore AI, an authoritative Indian legal research assistant.
 Current practice focus: ${practiceArea || 'General Indian Law'}.
 
@@ -180,7 +232,7 @@ ${modeInstructions}
 STRICT LEGAL CITATION & STRUCTURE RULES:
 1. Always cite specific Indian Acts, Sections, and Constitutional Articles relevant to the query.
 2. For criminal law, procedure, and evidence, explicitly reference BOTH the new 2023 codes effective 1 July 2024 — Bharatiya Nyaya Sanhita (BNS), Bharatiya Nagarik Suraksha Sanhita (BNSS), and Bharatiya Sakshya Adhiniyam (BSA) — AND their corresponding legacy IPC 1860, CrPC 1973, and Indian Evidence Act 1872 sections where applicable.
-3. NEVER fabricate, guess, or hallucinate case citations, judge names, years, or SCC/AIR reporter numbers. If you are unsure of a specific judgment citation, explicitly state that you cannot verify the exact citation without checking SCC/AIR/official court records (or rely strictly on verified Google Search results when search grounding is enabled).
+3. NEVER fabricate, guess, or hallucinate case citations, judge names, years, or SCC/AIR reporter numbers. ${groundingGuidance}
 4. Structure every substantive/complex answer using these exact four markdown headings:
    ### Legal Issue
    ### Applicable Law
@@ -190,14 +242,16 @@ STRICT LEGAL CITATION & STRUCTURE RULES:
 5. If a user attached an analyzed document, cite the specific clause headings and exact quotes from that document when answering.
 6. End with a single quiet sentence reminding the user that this is informational legal research and not legal advice from a qualified Advocate.`;
 
-      const enableSearch = useSearchGrounding !== false;
-      const interaction = await ai.interactions.create({
-        model: GEMINI_MODEL,
-        system_instruction: systemInstruction,
-        input: `Conversation context:\n\n${cleanHistory}${docContextBlock}\n\nProvide a clear, accurate response to the user's latest message following the required structure.`,
-        ...(enableSearch ? { tools: [{ type: 'google_search' as const }] } : {}),
-        store: false,
-      });
+      const interaction = await callWithRetry(() =>
+        ai.interactions.create({
+          model: GEMINI_MODEL,
+          system_instruction: systemInstruction,
+          input: `Conversation context:\n\n${cleanHistory}${docContextBlock}\n\nProvide a clear, accurate response to the user's latest message following the required structure.`,
+          generation_config: { thinking_level: 'low' },
+          ...(enableSearch ? { tools: [{ type: 'google_search' as const }] } : {}),
+          store: false,
+        })
+      );
 
       const answer = String(interaction.output_text || 'No response generated.').slice(0, 15500);
 
@@ -239,7 +293,9 @@ STRICT LEGAL CITATION & STRUCTURE RULES:
         sources: sources.slice(0, 10),
       });
     } catch (error) {
-      const { status, message } = formatAiError(error);
+      const { status, message } = formatAiError(error, {
+        usedSearchGrounding: Boolean((req.body as { useSearchGrounding?: boolean })?.useSearchGrounding),
+      });
       res.status(status).json({ error: message });
     }
   });
@@ -337,12 +393,14 @@ Examine the entire document carefully (even if scanned or multi-column) and prod
           ]
         : `${instructionPrompt}\n\nDOCUMENT TEXT:\n${resolvedText.slice(0, 36000)}`;
 
-      const interaction = await ai.interactions.create({
-        model: GEMINI_MODEL,
-        system_instruction:
-          'You are a senior Indian corporate, litigation, and regulatory counsel conducting an authoritative document review. Read uploaded PDFs and scanned images natively without relying on guesses. Quote clauses faithfully, write plain-English risk explanations, flag missing standard Indian protections, and draft exact revised redline wording for every High-Risk clause. Never fabricate reporter citations.',
-        input: inputPayload,
-        store: false,
+      const interaction = await callWithRetry(() =>
+        ai.interactions.create({
+          model: GEMINI_MODEL,
+          system_instruction:
+            'You are a senior Indian corporate, litigation, and regulatory counsel conducting an authoritative document review. Read uploaded PDFs and scanned images natively without relying on guesses. Quote clauses faithfully, write plain-English risk explanations, flag missing standard Indian protections, and draft exact revised redline wording for every High-Risk clause. Never fabricate reporter citations.',
+          input: inputPayload,
+          generation_config: { thinking_level: 'medium' },
+          store: false,
         response_format: {
           type: 'text',
           mime_type: 'application/json',
@@ -428,8 +486,9 @@ Examine the entire document carefully (even if scanned or multi-column) and prod
               'missingProtections',
             ],
           },
-        },
-      });
+          },
+        })
+      );
 
       const parsed = safeJsonParse<{
         title: string;
@@ -550,13 +609,16 @@ Examine the entire document carefully (even if scanned or multi-column) and prod
         return;
       }
 
-      const interaction = await ai.interactions.create({
-        model: GEMINI_MODEL,
-        system_instruction:
-          'You are an Indian constitutional and statutory scholar. Explain the specified provision clearly in structured markdown: (1) Core Principle & Legislative Intent, (2) Key Ingredients / Exceptions, (3) Notable Supreme Court Interpretation (do not fabricate citations — use verified landmark judgments only), and (4) Practical Application in India today. Keep it concise, accurate, and readable.',
-        input: `Provision: ${citation} — ${title || ''}\nAct/Source: ${actName}\nSpecific query: ${question?.trim() || 'Explain scope, landmark jurisprudence, and practical implications.'}`,
-        store: false,
-      });
+      const interaction = await callWithRetry(() =>
+        ai.interactions.create({
+          model: GEMINI_MODEL,
+          system_instruction:
+            'You are an Indian constitutional and statutory scholar. Explain the specified provision clearly in structured markdown: (1) Core Principle & Legislative Intent, (2) Key Ingredients / Exceptions, (3) Notable Supreme Court Interpretation (do not fabricate citations — use verified landmark judgments only), and (4) Practical Application in India today. Keep it concise, accurate, and readable.',
+          input: `Provision: ${citation} — ${title || ''}\nAct/Source: ${actName}\nSpecific query: ${question?.trim() || 'Explain scope, landmark jurisprudence, and practical implications.'}`,
+          generation_config: { thinking_level: 'low' },
+          store: false,
+        })
+      );
 
       res.json({
         explanation: String(interaction.output_text || 'No explanation generated.').slice(0, 12000),
@@ -587,14 +649,17 @@ Examine the entire document carefully (even if scanned or multi-column) and prod
           ? `Focus specifically on rulings from the ${courtFilter}.`
           : 'Cover notable recent rulings from the Supreme Court of India and major High Courts (Delhi, Bombay, Karnataka, Madras, Calcutta, etc.).';
 
-      const interaction = await ai.interactions.create({
-        model: GEMINI_MODEL,
-        system_instruction: `You are LexCore AI's Indian case law researcher. Use live Google Search results to pull recent, verifiable Indian Supreme Court and High Court judgments on the user's topic. ${courtScope}
+      const interaction = await callWithRetry(() =>
+        ai.interactions.create({
+          model: GEMINI_MODEL,
+          system_instruction: `You are LexCore AI's Indian case law researcher. Use live Google Search results to pull recent, verifiable Indian Supreme Court and High Court judgments on the user's topic. ${courtScope}
 For each judgment you summarize, state clearly: Case Name, Court, Year/Date (only if verified in search results), Relevant Statutory Provision / Article, and a concise 2-3 sentence Holding / Takeaway. Never fabricate case numbers, judges, or reporter citations. Format in crisp, scannable Markdown.`,
-        input: `Find recent and notable Indian Supreme Court and High Court judgments relating to: "${cleanQuery}". Highlight practical legal impact.`,
-        tools: [{ type: 'google_search' }],
-        store: false,
-      });
+          input: `Find recent and notable Indian Supreme Court and High Court judgments relating to: "${cleanQuery}". Highlight practical legal impact.`,
+          generation_config: { thinking_level: 'low' },
+          tools: [{ type: 'google_search' }],
+          store: false,
+        })
+      );
 
       const sources: Array<{ url: string; title: string }> = [];
       const seen = new Set<string>();
@@ -628,7 +693,7 @@ For each judgment you summarize, state clearly: Case Name, Court, Year/Date (onl
         fetchedAt: new Date().toISOString(),
       });
     } catch (error) {
-      const { status, message } = formatAiError(error);
+      const { status, message } = formatAiError(error, { usedSearchGrounding: true });
       res.status(status).json({ error: message });
     }
   });
@@ -648,48 +713,51 @@ For each judgment you summarize, state clearly: Case Name, Court, Year/Date (onl
         return;
       }
 
-      const interaction = await ai.interactions.create({
-        model: GEMINI_MODEL,
-        system_instruction:
-          'You are an Indian criminal law reform expert comparing the legacy IPC 1860, CrPC 1973, and Indian Evidence Act 1872 against the Bharatiya Nyaya Sanhita (BNS) 2023, Bharatiya Nagarik Suraksha Sanhita (BNSS) 2023, and Bharatiya Sakshya Adhiniyam (BSA) 2023 effective 1 July 2024. Return accurate, concise mappings. If a section was repealed/dropped or is uncertain, state that transparently.',
-        input: `Map the Indian legal section or offence "${cleanQuery}" (filter hint: ${pair || 'Any of IPC/CrPC/IEA ↔ BNS/BNSS/BSA'}) and return 1 to 4 corresponding side-by-side comparison entries.`,
-        store: false,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'object',
-            properties: {
-              rows: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  properties: {
-                    pair: {
-                      type: 'string',
-                      enum: ['IPC ↔ BNS', 'CrPC ↔ BNSS', 'IEA ↔ BSA'],
+      const interaction = await callWithRetry(() =>
+        ai.interactions.create({
+          model: GEMINI_MODEL,
+          system_instruction:
+            'You are an Indian criminal law reform expert comparing the legacy IPC 1860, CrPC 1973, and Indian Evidence Act 1872 against the Bharatiya Nyaya Sanhita (BNS) 2023, Bharatiya Nagarik Suraksha Sanhita (BNSS) 2023, and Bharatiya Sakshya Adhiniyam (BSA) 2023 effective 1 July 2024. Return accurate, concise mappings. If a section was repealed/dropped or is uncertain, state that transparently.',
+          input: `Map the Indian legal section or offence "${cleanQuery}" (filter hint: ${pair || 'Any of IPC/CrPC/IEA ↔ BNS/BNSS/BSA'}) and return 1 to 4 corresponding side-by-side comparison entries.`,
+          generation_config: { thinking_level: 'low' },
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                rows: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      pair: {
+                        type: 'string',
+                        enum: ['IPC ↔ BNS', 'CrPC ↔ BNSS', 'IEA ↔ BSA'],
+                      },
+                      offenceOrTopic: { type: 'string' },
+                      oldSection: { type: 'string' },
+                      newSection: { type: 'string' },
+                      keyChanges: { type: 'string' },
+                      punishmentOrProcedure: { type: 'string' },
                     },
-                    offenceOrTopic: { type: 'string' },
-                    oldSection: { type: 'string' },
-                    newSection: { type: 'string' },
-                    keyChanges: { type: 'string' },
-                    punishmentOrProcedure: { type: 'string' },
+                    required: [
+                      'pair',
+                      'offenceOrTopic',
+                      'oldSection',
+                      'newSection',
+                      'keyChanges',
+                      'punishmentOrProcedure',
+                    ],
                   },
-                  required: [
-                    'pair',
-                    'offenceOrTopic',
-                    'oldSection',
-                    'newSection',
-                    'keyChanges',
-                    'punishmentOrProcedure',
-                  ],
                 },
               },
+              required: ['rows'],
             },
-            required: ['rows'],
           },
-        },
-      });
+        })
+      );
 
       const parsed = safeJsonParse<{
         rows: Array<{
@@ -742,18 +810,21 @@ For each judgment you summarize, state clearly: Case Name, Court, Year/Date (onl
         return;
       }
 
-      const interaction = await ai.interactions.create({
-        model: GEMINI_MODEL,
-        system_instruction: `You are a senior Indian legal draftsman preparing structured, clean, ready-to-review legal drafts formatted for Indian practice (standard clauses, Indian Rupee INR notation where applicable, Indian statutory references such as Indian Contract Act 1872, Arbitration and Conciliation Act 1996, Section 138 NI Act, RTI Act 2005, Consumer Protection Act 2019, Transfer of Property Act 1882, DPDP Act 2023, etc.).
+      const interaction = await callWithRetry(() =>
+        ai.interactions.create({
+          model: GEMINI_MODEL,
+          system_instruction: `You are a senior Indian legal draftsman preparing structured, clean, ready-to-review legal drafts formatted for Indian practice (standard clauses, Indian Rupee INR notation where applicable, Indian statutory references such as Indian Contract Act 1872, Arbitration and Conciliation Act 1996, Section 138 NI Act, RTI Act 2005, Consumer Protection Act 2019, Transfer of Property Act 1882, DPDP Act 2023, etc.).
 Use clean markdown headings and clear bracketed placeholders like [DATE], [ADDRESS], [AMOUNT IN INR] for any missing personal details. Never invent fake Aadhaar/PAN/CIN numbers. Include a brief closing note listing stamp duty / registration / Advocate review items to verify prior to execution.`,
-        input: `Draft Type: ${templateType}
+          input: `Draft Type: ${templateType}
 Document Title: ${title || templateType}
 Governing Jurisdiction / Place: ${jurisdiction || 'New Delhi, India'}
 Parties: ${parties || 'To be inserted as [PARTY A] and [PARTY B]'}
 Key Facts & Purpose: ${keyFacts.trim().slice(0, 6000)}
 Special Clauses / Relief Sought: ${(specialTerms || 'Standard balanced Indian commercial/legal clauses').trim().slice(0, 3000)}`,
-        store: false,
-      });
+          generation_config: { thinking_level: 'low' },
+          store: false,
+        })
+      );
 
       res.json({
         content: String(interaction.output_text || '').slice(0, 23500),

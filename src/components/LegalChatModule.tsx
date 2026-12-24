@@ -11,6 +11,7 @@ import {
 import {
   AlertCircle,
   Check,
+  Copy,
   ExternalLink,
   FileText,
   Globe,
@@ -19,6 +20,7 @@ import {
   MessageSquarePlus,
   Paperclip,
   Pencil,
+  Plus,
   Send,
   Trash2,
   X,
@@ -80,6 +82,12 @@ function parseGroundedCitation(entry: string): { title: string; url: string | nu
   return { title: entry, url: null };
 }
 
+function parseUserMessageContent(content: string): { docTitle: string | null; body: string } {
+  const match = content.match(/^\[Context:\s*([^\]]+)\]\r?\n([\s\S]*)$/);
+  if (!match) return { docTitle: null, body: content };
+  return { docTitle: match[1].trim(), body: match[2] };
+}
+
 export function LegalChatModule({
   uid,
   emailVerified,
@@ -87,12 +95,22 @@ export function LegalChatModule({
   documents,
   initialSessionId,
 }: LegalChatModuleProps) {
-  const [selectedSessionId, setSelectedSessionId] = useState<string>(
-    initialSessionId || sessions[0]?.id || ''
+  const [selectedSessionId, setSelectedSessionId] = useState<string>(() => {
+    if (initialSessionId && sessions.some((s) => s.id === initialSessionId)) {
+      return initialSessionId;
+    }
+    return sessions[0]?.id || '';
+  });
+  const [isComposingNew, setIsComposingNew] = useState(false);
+  const pendingSessionIdRef = useRef<string | null>(null);
+  const lastAppliedInitialIdRef = useRef<string | undefined>(
+    initialSessionId && sessions.some((s) => s.id === initialSessionId)
+      ? initialSessionId
+      : undefined
   );
   const [practiceArea, setPracticeArea] = useState('General Indian Law');
   const [mode, setMode] = useState<'citizen' | 'advocate'>('advocate');
-  const [verifyWithSearch, setVerifyWithSearch] = useState(true);
+  const [verifyWithSearch, setVerifyWithSearch] = useState(false);
   const [attachedDocId, setAttachedDocId] = useState<string>('');
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
   const [mobileHistoryOpen, setMobileHistoryOpen] = useState(false);
@@ -106,18 +124,84 @@ export function LegalChatModule({
   const [inputText, setInputText] = useState('');
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const attachContainerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (initialSessionId && sessions.some((s) => s.id === initialSessionId)) {
+    if (!attachMenuOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        attachContainerRef.current &&
+        !attachContainerRef.current.contains(event.target as Node)
+      ) {
+        setAttachMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setAttachMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [attachMenuOpen]);
+
+  const handleCopyMessage = async (msgId: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedMsgId(msgId);
+      setTimeout(() => {
+        setCopiedMsgId((prev) => (prev === msgId ? null : prev));
+      }, 1800);
+    } catch {
+      // Clipboard unavailable in restricted browser context
+    }
+  };
+
+  useEffect(() => {
+    if (
+      pendingSessionIdRef.current &&
+      sessions.some((s) => s.id === pendingSessionIdRef.current)
+    ) {
+      pendingSessionIdRef.current = null;
+    }
+
+    if (
+      initialSessionId &&
+      initialSessionId !== lastAppliedInitialIdRef.current &&
+      sessions.some((s) => s.id === initialSessionId)
+    ) {
+      lastAppliedInitialIdRef.current = initialSessionId;
+      setIsComposingNew(false);
       setSelectedSessionId(initialSessionId);
-    } else if (!selectedSessionId && sessions.length > 0) {
+      return;
+    }
+
+    if (
+      selectedSessionId &&
+      pendingSessionIdRef.current !== selectedSessionId &&
+      !sessions.some((s) => s.id === selectedSessionId)
+    ) {
+      setSelectedSessionId(sessions[0]?.id || '');
+      return;
+    }
+
+    if (!selectedSessionId && !isComposingNew && sessions.length > 0) {
       setSelectedSessionId(sessions[0].id);
     }
-  }, [initialSessionId, sessions, selectedSessionId]);
+  }, [initialSessionId, sessions, selectedSessionId, isComposingNew]);
+
+  const selectedSessionExists = Boolean(
+    selectedSessionId &&
+      (sessions.some((s) => s.id === selectedSessionId) ||
+        pendingSessionIdRef.current === selectedSessionId)
+  );
 
   useEffect(() => {
-    if (!uid || !selectedSessionId) {
+    if (!uid || !selectedSessionId || !selectedSessionExists) {
       setMessages([]);
       return;
     }
@@ -147,7 +231,7 @@ export function LegalChatModule({
       }
     );
     return unsub;
-  }, [uid, selectedSessionId]);
+  }, [uid, selectedSessionId, selectedSessionExists]);
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -165,6 +249,8 @@ export function LegalChatModule({
     mode === 'citizen' ? STARTER_PROMPTS_CITIZEN : STARTER_PROMPTS_ADVOCATE;
 
   const handleNewSession = () => {
+    pendingSessionIdRef.current = null;
+    setIsComposingNew(true);
     setSelectedSessionId('');
     setMessages([]);
     setError('');
@@ -200,14 +286,24 @@ export function LegalChatModule({
 
   const handleDeleteSession = async (sessionId: string) => {
     setError('');
+    setConfirmDeleteId(null);
+    const wasSelected = selectedSessionId === sessionId;
+    if (pendingSessionIdRef.current === sessionId) {
+      pendingSessionIdRef.current = null;
+    }
+    if (wasSelected) {
+      const remaining = sessions.filter((s) => s.id !== sessionId);
+      setMessages([]);
+      setSelectedSessionId(remaining[0]?.id || '');
+      if (remaining.length === 0) setIsComposingNew(true);
+    }
     try {
-      await deleteChatSessionRecord(sessionId);
-      setConfirmDeleteId(null);
-      if (selectedSessionId === sessionId) {
-        const remaining = sessions.filter((s) => s.id !== sessionId);
-        setSelectedSessionId(remaining[0]?.id || '');
-      }
+      await deleteChatSessionRecord(sessionId, uid);
     } catch (err) {
+      if (wasSelected) {
+        setSelectedSessionId(sessionId);
+        setIsComposingNew(false);
+      }
       setError(err instanceof Error ? err.message : 'Failed to delete session.');
     }
   };
@@ -238,6 +334,8 @@ export function LegalChatModule({
           practiceArea: sessionArea,
         });
         currentCount = 0;
+        pendingSessionIdRef.current = currentSessionId;
+        setIsComposingNew(false);
         setSelectedSessionId(currentSessionId);
         await logActivity({
           ownerId: uid,
@@ -317,9 +415,23 @@ export function LegalChatModule({
 
   const renderSessionList = () => (
     <div className="flex flex-col h-full">
-      <div className="px-4 py-3 border-b border-zinc-200 flex items-center justify-between shrink-0">
-        <span className="text-xs font-semibold text-slate-900">Chat history</span>
-        <span className="text-[11px] font-mono text-zinc-500 tabular-nums">{sessions.length}</span>
+      <div className="px-4 py-3 border-b border-zinc-200 flex items-center justify-between shrink-0 gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="text-xs font-semibold text-slate-900">Chat history</span>
+          <span className="text-[11px] font-mono text-zinc-500 tabular-nums">
+            {sessions.length}
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={handleNewSession}
+          title="New chat session"
+          aria-label="Create new chat session"
+          className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-zinc-200 bg-zinc-50 hover:bg-zinc-100 text-[11px] font-medium text-slate-800 transition-colors cursor-pointer shrink-0"
+        >
+          <Plus className="w-3 h-3 text-amber-700" />
+          <span>New</span>
+        </button>
       </div>
 
       {sessions.length === 0 ? (
@@ -396,6 +508,7 @@ export function LegalChatModule({
                     <button
                       type="button"
                       onClick={() => {
+                        setIsComposingNew(false);
                         setSelectedSessionId(s.id);
                         setMobileHistoryOpen(false);
                       }}
@@ -413,7 +526,13 @@ export function LegalChatModule({
                       </p>
                     </button>
 
-                    <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
+                    <div
+                      className={`flex items-center gap-0.5 transition-opacity shrink-0 ${
+                        isActive
+                          ? 'opacity-100'
+                          : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
+                      }`}
+                    >
                       <button
                         type="button"
                         onClick={() => handleStartRename(s)}
@@ -488,7 +607,7 @@ export function LegalChatModule({
                   : 'text-zinc-600 hover:text-slate-900'
               }`}
             >
-              Advocate / Student
+              Advocate / Student Mode
             </button>
           </div>
 
@@ -575,6 +694,21 @@ export function LegalChatModule({
 
         {/* Active Conversation Panel */}
         <section className="lg:col-span-9 flex flex-col bg-white border border-zinc-200 rounded-xl overflow-hidden min-h-0">
+          {activeSession && (
+            <div className="px-5 py-2.5 border-b border-zinc-100 bg-zinc-50/70 flex items-center justify-between gap-3 shrink-0">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-slate-900 truncate">
+                  {activeSession.title}
+                </p>
+                <p className="text-[11px] text-zinc-500 truncate">
+                  {activeSession.practiceArea} · Updated {formatTimestamp(activeSession.updatedAt)}
+                </p>
+              </div>
+              <span className="text-[11px] font-mono text-zinc-500 tabular-nums shrink-0">
+                {messages.length} {messages.length === 1 ? 'msg' : 'msgs'}
+              </span>
+            </div>
+          )}
           <div ref={scrollRef} className="flex-1 overflow-y-auto px-5 py-5 space-y-5">
             {messages.length === 0 ? (
               <div className="max-w-2xl mx-auto py-6">
@@ -656,10 +790,41 @@ export function LegalChatModule({
                               {plainCitations.map((c) => c.title).join(' · ')}
                             </div>
                           )}
+
+                          <div className="mt-2.5 pt-2 border-t border-zinc-200/70 flex items-center justify-end">
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyMessage(msg.id, msg.content)}
+                              className="inline-flex items-center gap-1 text-[11px] text-zinc-500 hover:text-slate-900 cursor-pointer"
+                            >
+                              {copiedMsgId === msg.id ? (
+                                <>
+                                  <Check className="w-3 h-3 text-emerald-700" />
+                                  <span className="text-emerald-700">Copied</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3 h-3" />
+                                  <span>Copy</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
                         </>
-                      ) : (
-                        <p className="whitespace-pre-wrap leading-relaxed">{msg.content}</p>
-                      )}
+                      ) : (() => {
+                        const parsed = parseUserMessageContent(msg.content);
+                        return (
+                          <div className="space-y-1.5">
+                            {parsed.docTitle && (
+                              <div className="inline-flex items-center gap-1.5 rounded-md bg-slate-800 border border-slate-700 px-2 py-0.5 text-[11px] text-amber-300 max-w-full">
+                                <FileText className="w-3 h-3 shrink-0" />
+                                <span className="truncate">{parsed.docTitle}</span>
+                              </div>
+                            )}
+                            <p className="whitespace-pre-wrap leading-relaxed">{parsed.body}</p>
+                          </div>
+                        );
+                      })()}
                     </div>
                   </div>
                 );
@@ -719,12 +884,14 @@ export function LegalChatModule({
 
             <div className="flex items-end gap-2 relative">
               {/* Attach Analyzed Document Dropdown Trigger */}
-              <div className="relative shrink-0">
+              <div ref={attachContainerRef} className="relative shrink-0">
                 <button
                   type="button"
                   onClick={() => setAttachMenuOpen((prev) => !prev)}
                   title="Attach Analyzed Document"
                   aria-label="Attach Analyzed Document"
+                  aria-expanded={attachMenuOpen}
+                  aria-haspopup="listbox"
                   className={`inline-flex items-center gap-1.5 px-3 py-2.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
                     attachedDoc
                       ? 'bg-amber-50 border-amber-300 text-amber-900'
@@ -732,11 +899,17 @@ export function LegalChatModule({
                   }`}
                 >
                   <Paperclip className="w-4 h-4 shrink-0" />
-                  <span className="hidden sm:inline">Attach doc</span>
+                  <span className="hidden sm:inline">
+                    {attachedDoc ? 'Change doc' : 'Attach doc'}
+                  </span>
                 </button>
 
                 {attachMenuOpen && (
-                  <div className="absolute bottom-full left-0 mb-2 w-80 max-w-[82vw] bg-white border border-zinc-200 rounded-xl shadow-lg z-30 overflow-hidden">
+                  <div
+                    role="listbox"
+                    aria-label="Analyzed documents"
+                    className="absolute bottom-full left-0 mb-2 w-80 max-w-[82vw] bg-white border border-zinc-200 rounded-xl shadow-lg z-30 overflow-hidden"
+                  >
                     <div className="px-3.5 py-2.5 border-b border-zinc-100 flex items-center justify-between text-xs">
                       <span className="font-semibold text-slate-900">
                         Attach Analyzed Document
@@ -744,6 +917,7 @@ export function LegalChatModule({
                       <button
                         type="button"
                         onClick={() => setAttachMenuOpen(false)}
+                        aria-label="Close document picker"
                         className="text-zinc-400 hover:text-slate-700 cursor-pointer"
                       >
                         <X className="w-3.5 h-3.5" />
@@ -756,27 +930,44 @@ export function LegalChatModule({
                         Analyzer first to ground your chat in it.
                       </p>
                     ) : (
-                      <div className="max-h-60 overflow-y-auto divide-y divide-zinc-100">
+                      <div className="max-h-64 overflow-y-auto divide-y divide-zinc-100">
                         {documents.map((docItem) => {
                           const selected = docItem.id === attachedDocId;
+                          const riskColor =
+                            docItem.overallRisk === 'High'
+                              ? 'text-red-700'
+                              : docItem.overallRisk === 'Medium' ||
+                                  docItem.overallRisk === 'Moderate'
+                                ? 'text-amber-700'
+                                : 'text-emerald-700';
                           return (
                             <button
                               key={docItem.id}
                               type="button"
+                              role="option"
+                              aria-selected={selected}
                               onClick={() => {
                                 setAttachedDocId(selected ? '' : docItem.id);
                                 setAttachMenuOpen(false);
                               }}
-                              className={`w-full text-left px-3.5 py-2.5 hover:bg-zinc-50 transition-colors cursor-pointer ${
+                              className={`w-full text-left px-3.5 py-2.5 hover:bg-zinc-50 transition-colors cursor-pointer flex items-start justify-between gap-2 ${
                                 selected ? 'bg-amber-50/60' : ''
                               }`}
                             >
-                              <p className="text-xs font-medium text-slate-900 truncate">
-                                {docItem.title}
-                              </p>
-                              <p className="text-[11px] text-zinc-500 truncate mt-0.5">
-                                {docItem.docType} · {docItem.jurisdiction}
-                              </p>
+                              <div className="min-w-0">
+                                <p className="text-xs font-medium text-slate-900 truncate">
+                                  {docItem.title}
+                                </p>
+                                <p className="text-[11px] text-zinc-500 truncate mt-0.5">
+                                  {docItem.docType} · {docItem.jurisdiction}
+                                </p>
+                                <p className={`text-[10px] font-medium mt-0.5 ${riskColor}`}>
+                                  {docItem.overallRisk} Risk · {docItem.highRiskCount} high flagged
+                                </p>
+                              </div>
+                              {selected && (
+                                <Check className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                              )}
                             </button>
                           );
                         })}
