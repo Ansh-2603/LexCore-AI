@@ -52,23 +52,41 @@ export async function ensureUserProfile(params: {
   displayName: string;
   email: string;
   roleLabel?: UserProfile['roleLabel'];
-}): Promise<void> {
+}): Promise<UserProfile | null> {
   const path = `users/${params.uid}`;
   const ref = doc(db, 'users', params.uid);
   try {
     const snap = await getDoc(ref);
     if (!snap.exists()) {
-      await setDoc(ref, {
+      const profileData: Omit<UserProfile, 'createdAt' | 'updatedAt'> = {
         uid: sanitizeId(params.uid),
         displayName: truncate(params.displayName || params.email.split('@')[0] || 'Counsel', 120),
         email: truncate(params.email, 200),
         roleLabel: params.roleLabel || 'Advocate',
+      };
+      await setDoc(ref, {
+        ...profileData,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      return profileData;
     }
+    return snap.data() as UserProfile;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function acceptDisclaimerRecord(uid: string): Promise<void> {
+  const path = `users/${uid}`;
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      disclaimerAccepted: true,
+      disclaimerAcceptedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 

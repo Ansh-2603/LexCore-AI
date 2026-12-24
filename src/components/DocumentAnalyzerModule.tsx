@@ -123,6 +123,12 @@ export function DocumentAnalyzerModule({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [previewCache, setPreviewCache] = useState<Record<string, SessionPreviewAsset>>({});
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [piiChecklist, setPiiChecklist] = useState({
+    aadhaar: false,
+    pan: false,
+    bank: false,
+    contact: false,
+  });
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const reattachInputRef = useRef<HTMLInputElement | null>(null);
@@ -416,7 +422,7 @@ export function DocumentAnalyzerModule({
     const textPreview = activePreview?.extractedText || activeDoc.sourceExcerpt;
 
     return (
-      <div className="bg-white border border-zinc-200 rounded-xl flex flex-col overflow-hidden h-[calc(100vh-225px)] min-h-[540px] lg:sticky lg:top-4">
+      <div className="bg-white border border-zinc-200 rounded-xl flex flex-col overflow-hidden h-[360px] sm:h-[460px] lg:h-[calc(100vh-225px)] lg:min-h-[540px] lg:sticky lg:top-4">
         <div className="px-4 py-3 border-b border-zinc-200 bg-zinc-50/70 flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             <FileText className="w-4 h-4 text-slate-600 shrink-0" />
@@ -514,7 +520,7 @@ export function DocumentAnalyzerModule({
               </button>
 
               {historyOpen && (
-                <div className="absolute right-0 mt-2 w-80 bg-white border border-zinc-200 rounded-xl shadow-lg z-30 overflow-hidden">
+                <div className="absolute right-0 mt-2 w-80 max-w-[calc(100vw-2rem)] bg-white border border-zinc-200 rounded-xl shadow-lg z-30 overflow-hidden">
                   <div className="px-3.5 py-2.5 border-b border-zinc-100 text-xs font-semibold text-slate-900">
                     Saved document reviews
                   </div>
@@ -631,6 +637,72 @@ export function DocumentAnalyzerModule({
                 PDFs and scanned images are read directly via multimodal AI without external OCR.
                 DOCX files are extracted cleanly on the server.
               </p>
+            </div>
+
+            {/* Privacy & PII Redaction Checklist */}
+            <div className="rounded-xl border border-amber-200 bg-amber-50/55 p-4 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0" />
+                  <p className="text-xs font-semibold text-amber-950">
+                    Privacy &amp; PII Redaction Checklist (Recommended)
+                  </p>
+                </div>
+                <span className="text-[11px] font-mono text-amber-900/80 tabular-nums">
+                  {Object.values(piiChecklist).filter(Boolean).length} / 4 checked
+                </span>
+              </div>
+              <p className="text-[11px] text-amber-950/85 leading-relaxed">
+                Before uploading, consider redacting sensitive personal data if you prefer not to
+                send it for AI analysis. Original PDFs and images are never stored permanently in
+                Firestore.
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-0.5 text-[11px] text-slate-800">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={piiChecklist.aadhaar}
+                    onChange={(e) =>
+                      setPiiChecklist((prev) => ({ ...prev, aadhaar: e.target.checked }))
+                    }
+                    className="w-3.5 h-3.5 accent-slate-900 shrink-0"
+                  />
+                  <span>Aadhaar numbers (12-digit ID / VID)</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={piiChecklist.pan}
+                    onChange={(e) =>
+                      setPiiChecklist((prev) => ({ ...prev, pan: e.target.checked }))
+                    }
+                    className="w-3.5 h-3.5 accent-slate-900 shrink-0"
+                  />
+                  <span>PAN &amp; tax identification numbers</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={piiChecklist.bank}
+                    onChange={(e) =>
+                      setPiiChecklist((prev) => ({ ...prev, bank: e.target.checked }))
+                    }
+                    className="w-3.5 h-3.5 accent-slate-900 shrink-0"
+                  />
+                  <span>Bank account, IFSC &amp; card numbers</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={piiChecklist.contact}
+                    onChange={(e) =>
+                      setPiiChecklist((prev) => ({ ...prev, contact: e.target.checked }))
+                    }
+                    className="w-3.5 h-3.5 accent-slate-900 shrink-0"
+                  />
+                  <span>Unnecessary phone, email &amp; home address</span>
+                </label>
+              </div>
             </div>
 
             {/* Drag & Drop Zone */}

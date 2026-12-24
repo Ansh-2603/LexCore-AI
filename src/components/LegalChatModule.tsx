@@ -566,7 +566,7 @@ export function LegalChatModule({
   );
 
   return (
-    <div className="flex flex-col h-[calc(100vh-148px)] min-h-[580px]">
+    <div className="flex flex-col min-h-[600px] h-[calc(100vh-180px)] lg:h-[calc(100vh-148px)]">
       {/* Top Bar: Title + Mode Toggle + Search Verification + Practice Area + New Session */}
       <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 pb-4 border-b border-zinc-200 shrink-0">
         <div>

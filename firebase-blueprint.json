@@ -27,6 +27,13 @@
           "type": "string",
           "maxLength": 80
         },
+        "disclaimerAccepted": {
+          "type": "boolean"
+        },
+        "disclaimerAcceptedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"

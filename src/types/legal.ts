@@ -10,8 +10,17 @@ export interface UserProfile {
   email: string;
   roleLabel: 'Advocate' | 'In-House Counsel' | 'Law Student' | 'Legal Researcher' | 'Citizen';
   barCouncilId?: string;
+  disclaimerAccepted?: boolean;
+  disclaimerAcceptedAt?: Timestamp | null;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
+}
+
+export interface StatuteJumpTarget {
+  tab: 'constitution' | 'crossref' | 'caselaw';
+  articleId?: string;
+  query?: string;
+  key: string;
 }
 
 export interface ChatSession {

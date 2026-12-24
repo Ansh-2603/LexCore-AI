@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
@@ -21,12 +21,13 @@ import {
   LawCrossReference,
 } from '../data/indianLegalReference';
 import { toggleBookmarkRecord } from '../lib/workspaceData';
-import { StatuteBookmark } from '../types/legal';
+import { StatuteBookmark, StatuteJumpTarget } from '../types/legal';
 
 interface StatuteExplorerModuleProps {
   uid: string;
   emailVerified: boolean;
   bookmarks: StatuteBookmark[];
+  initialTarget?: StatuteJumpTarget;
 }
 
 type ExplorerTab = 'constitution' | 'crossref' | 'caselaw';
@@ -56,6 +57,7 @@ export function StatuteExplorerModule({
   uid,
   emailVerified,
   bookmarks,
+  initialTarget,
 }: StatuteExplorerModuleProps) {
   const [activeTab, setActiveTab] = useState<ExplorerTab>('constitution');
   const [error, setError] = useState('');
@@ -83,6 +85,24 @@ export function StatuteExplorerModule({
   const [xrefPair, setXrefPair] = useState<'All' | 'IPC ↔ BNS' | 'CrPC ↔ BNSS' | 'IEA ↔ BSA'>('All');
   const [customXrefRows, setCustomXrefRows] = useState<LawCrossReference[]>([]);
   const [lookingUpXref, setLookingUpXref] = useState(false);
+  const lastJumpKeyRef = useRef<string | undefined>(undefined);
+
+  useEffect(() => {
+    if (!initialTarget || initialTarget.key === lastJumpKeyRef.current) return;
+    lastJumpKeyRef.current = initialTarget.key;
+    setActiveTab(initialTarget.tab);
+    if (initialTarget.tab === 'constitution') {
+      if (initialTarget.articleId) setSelectedArticleId(initialTarget.articleId);
+      setConstPart('All Parts');
+      setShowSavedOnly(false);
+      setConstSearch('');
+    } else if (initialTarget.tab === 'crossref') {
+      setXrefPair('All');
+      setXrefSearch(initialTarget.query || '');
+    } else if (initialTarget.tab === 'caselaw' && initialTarget.query) {
+      setCaseQuery(initialTarget.query);
+    }
+  }, [initialTarget]);
 
   const bookmarkMap = useMemo(() => {
     const map = new Map<string, StatuteBookmark>();

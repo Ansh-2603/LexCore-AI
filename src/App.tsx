@@ -12,9 +12,9 @@ import {
   User,
 } from 'firebase/auth';
 import { collection, limit, onSnapshot, query, where } from 'firebase/firestore';
-import { AlertCircle, Menu, RefreshCw, Scale } from 'lucide-react';
+import { AlertCircle, Menu, RefreshCw, Scale, Search } from 'lucide-react';
 import { auth, db, handleFirestoreError, OperationType } from './lib/firebase';
-import { ensureUserProfile } from './lib/workspaceData';
+import { acceptDisclaimerRecord, ensureUserProfile } from './lib/workspaceData';
 import {
   ActivityEvent,
   AnalyzedDocument,
@@ -22,6 +22,7 @@ import {
   LegalDraft,
   ModuleId,
   StatuteBookmark,
+  StatuteJumpTarget,
 } from './types/legal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AuthScreen } from './components/AuthScreen';
@@ -31,6 +32,8 @@ import { LegalChatModule } from './components/LegalChatModule';
 import { DocumentAnalyzerModule } from './components/DocumentAnalyzerModule';
 import { StatuteExplorerModule } from './components/StatuteExplorerModule';
 import { LegalDrafterModule } from './components/LegalDrafterModule';
+import { LegalDisclaimerModal } from './components/LegalDisclaimerModal';
+import { CommandPalette } from './components/CommandPalette';
 
 const MODULE_LABELS: Record<ModuleId, string> = {
   dashboard: 'Dashboard',
@@ -56,8 +59,15 @@ function WorkspaceApp() {
   const [user, setUser] = useState<User | null>(null);
   const [activeModule, setActiveModule] = useState<ModuleId>('dashboard');
   const [targetItemId, setTargetItemId] = useState<string | undefined>(undefined);
+  const [statuteJumpTarget, setStatuteJumpTarget] = useState<StatuteJumpTarget | undefined>(
+    undefined
+  );
+  const [commandOpen, setCommandOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  const [profileLoaded, setProfileLoaded] = useState(false);
+  const [disclaimerAccepted, setDisclaimerAccepted] = useState(true);
 
   const [documents, setDocuments] = useState<AnalyzedDocument[]>([]);
   const [chatSessions, setChatSessions] = useState<ChatSession[]>([]);
@@ -69,6 +79,17 @@ function WorkspaceApp() {
   const [refreshingVerification, setRefreshingVerification] = useState(false);
 
   useEffect(() => {
+    const handleGlobalShortcut = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', handleGlobalShortcut);
+    return () => window.removeEventListener('keydown', handleGlobalShortcut);
+  }, []);
+
+  useEffect(() => {
     const unsub = onAuthStateChanged(auth, (nextUser) => {
       setUser(nextUser);
       setAuthReady(true);
@@ -78,6 +99,9 @@ function WorkspaceApp() {
         setDrafts([]);
         setBookmarks([]);
         setActivities([]);
+        setProfileLoaded(false);
+        setDisclaimerAccepted(true);
+        setCommandOpen(false);
         setDataLoading(false);
       }
     });
@@ -90,17 +114,30 @@ function WorkspaceApp() {
   useEffect(() => {
     if (!authReady || !uid || !user) return;
     if (!emailVerified) {
+      setProfileLoaded(false);
       setDataLoading(false);
       return;
     }
 
+    let cancelled = false;
     void ensureUserProfile({
       uid,
       displayName: user.displayName || user.email?.split('@')[0] || 'Counsel',
       email: user.email || '',
-    }).catch(() => {
-      // Errors logged in handleFirestoreError
-    });
+    })
+      .then((profile) => {
+        if (cancelled) return;
+        setDisclaimerAccepted(Boolean(profile?.disclaimerAccepted));
+        setProfileLoaded(true);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setProfileLoaded(true);
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [authReady, uid, emailVerified, user]);
 
   useEffect(() => {
@@ -211,6 +248,18 @@ function WorkspaceApp() {
     setTargetItemId(targetId);
   };
 
+  const handleJumpStatute = (target: StatuteJumpTarget) => {
+    setActiveModule('statutes');
+    setTargetItemId(undefined);
+    setStatuteJumpTarget(target);
+  };
+
+  const handleAcceptDisclaimer = async () => {
+    if (!uid) return;
+    await acceptDisclaimerRecord(uid);
+    setDisclaimerAccepted(true);
+  };
+
   const handleSignOut = async () => {
     await signOut(auth);
   };
@@ -301,7 +350,21 @@ function WorkspaceApp() {
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
-            <span className="hidden sm:inline text-xs text-zinc-500 whitespace-nowrap truncate max-w-[180px]">
+            <button
+              type="button"
+              onClick={() => setCommandOpen(true)}
+              aria-label="Open global search"
+              className="inline-flex items-center gap-2 px-2.5 sm:px-3 py-1.5 rounded-lg border border-zinc-200 bg-zinc-50 hover:bg-white hover:border-zinc-300 text-xs text-zinc-500 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Search className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+              <span className="hidden md:inline">Search docs, chats, BNS…</span>
+              <span className="hidden sm:inline md:hidden">Search…</span>
+              <kbd className="hidden sm:inline font-mono text-[10px] text-zinc-500 bg-white border border-zinc-200 px-1.5 py-0.5 rounded">
+                Ctrl K
+              </kbd>
+            </button>
+
+            <span className="hidden lg:inline text-xs text-zinc-500 whitespace-nowrap truncate max-w-[180px]">
               {user.displayName || user.email}
             </span>
           </div>
@@ -374,6 +437,7 @@ function WorkspaceApp() {
                 uid={uid}
                 emailVerified={emailVerified}
                 bookmarks={bookmarks}
+                initialTarget={statuteJumpTarget}
               />
             )}
             {activeModule === 'drafter' && (
@@ -393,6 +457,26 @@ function WorkspaceApp() {
           <span>Informational purposes only. Not a substitute for a qualified Advocate.</span>
         </footer>
       </div>
+
+      {/* Global Ctrl+K / Cmd+K Command Palette */}
+      <CommandPalette
+        open={commandOpen}
+        onClose={() => setCommandOpen(false)}
+        documents={documents}
+        chatSessions={chatSessions}
+        drafts={drafts}
+        onNavigateModule={handleNavigate}
+        onJumpStatute={handleJumpStatute}
+      />
+
+      {/* First-Time Terms of Use & Legal Disclaimer Modal */}
+      {emailVerified && profileLoaded && !disclaimerAccepted && (
+        <LegalDisclaimerModal
+          userName={user.displayName || user.email?.split('@')[0] || 'Counsel'}
+          onAccept={handleAcceptDisclaimer}
+          onDeclineSignOut={handleSignOut}
+        />
+      )}
     </div>
   );
 }

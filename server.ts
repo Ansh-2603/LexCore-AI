@@ -794,18 +794,36 @@ For each judgment you summarize, state clearly: Case Name, Court, Year/Date (onl
   app.post('/api/legal/draft', async (req: Request, res: Response) => {
     if (!requireApiKey(res)) return;
     try {
-      const { templateType, title, jurisdiction, parties, keyFacts, specialTerms } = req.body as {
+      const {
+        templateType,
+        title,
+        jurisdiction,
+        parties,
+        keyFacts,
+        specialTerms,
+        structuredFields,
+      } = req.body as {
         templateType?: string;
         title?: string;
         jurisdiction?: string;
         parties?: string;
         keyFacts?: string;
         specialTerms?: string;
+        structuredFields?: Record<string, string>;
       };
 
-      if (!templateType || !keyFacts || keyFacts.trim().length < 10) {
+      const fieldLines =
+        structuredFields && typeof structuredFields === 'object'
+          ? Object.entries(structuredFields)
+              .filter(([, v]) => typeof v === 'string' && v.trim().length > 0)
+              .slice(0, 20)
+              .map(([k, v]) => `- ${k}: ${v.trim().slice(0, 800)}`)
+              .join('\n')
+          : '';
+
+      if (!templateType || ((!keyFacts || keyFacts.trim().length < 5) && !fieldLines)) {
         res.status(400).json({
-          error: 'Please select a document type and provide key facts or instructions.',
+          error: 'Please select a document type and fill in the required template fields.',
         });
         return;
       }
@@ -813,14 +831,16 @@ For each judgment you summarize, state clearly: Case Name, Court, Year/Date (onl
       const interaction = await callWithRetry(() =>
         ai.interactions.create({
           model: GEMINI_MODEL,
-          system_instruction: `You are a senior Indian legal draftsman preparing structured, clean, ready-to-review legal drafts formatted for Indian practice (standard clauses, Indian Rupee INR notation where applicable, Indian statutory references such as Indian Contract Act 1872, Arbitration and Conciliation Act 1996, Section 138 NI Act, RTI Act 2005, Consumer Protection Act 2019, Transfer of Property Act 1882, DPDP Act 2023, etc.).
-Use clean markdown headings and clear bracketed placeholders like [DATE], [ADDRESS], [AMOUNT IN INR] for any missing personal details. Never invent fake Aadhaar/PAN/CIN numbers. Include a brief closing note listing stamp duty / registration / Advocate review items to verify prior to execution.`,
+          system_instruction: `You are a senior Indian legal draftsman preparing structured, clean, ready-to-review legal documents formatted for Indian practice (standard numbered clauses, Indian Rupee INR notation where applicable, and accurate Indian statutory references such as Indian Contract Act 1872, Arbitration and Conciliation Act 1996, Section 138 Negotiable Instruments Act 1881, RTI Act 2005, Registration Act 1908, Transfer of Property Act 1882, Maharashtra/State Rent Control or Leave & License conventions, Consumer Protection Act 2019, and DPDP Act 2023).
+Avoid unenforceable post-employment non-compete clauses barred by Section 27 of the Indian Contract Act, 1872, and avoid unilateral sole arbitrator appointment clauses barred by Section 12(5) of the Arbitration & Conciliation Act, 1996.
+Use clean markdown headings (##, ###), bold clause titles, and clear bracketed placeholders like [DATE], [ADDRESS], [AMOUNT IN INR] for any missing personal details. Never invent fake Aadhaar/PAN/CIN/cheque numbers. Include a brief closing blockquote noting stamp duty, registration, filing fee, and Advocate review checks prior to execution.`,
           input: `Draft Type: ${templateType}
 Document Title: ${title || templateType}
 Governing Jurisdiction / Place: ${jurisdiction || 'New Delhi, India'}
 Parties: ${parties || 'To be inserted as [PARTY A] and [PARTY B]'}
-Key Facts & Purpose: ${keyFacts.trim().slice(0, 6000)}
-Special Clauses / Relief Sought: ${(specialTerms || 'Standard balanced Indian commercial/legal clauses').trim().slice(0, 3000)}`,
+${fieldLines ? `\nStructured Form Details:\n${fieldLines}\n` : ''}
+Key Facts & Purpose: ${(keyFacts || 'Prepare a comprehensive standard balanced draft using the structured details above.').trim().slice(0, 6000)}
+Special Clauses / Relief Sought: ${(specialTerms || 'Standard balanced Indian commercial/legal protections').trim().slice(0, 3000)}`,
           generation_config: { thinking_level: 'low' },
           store: false,
         })
@@ -829,6 +849,62 @@ Special Clauses / Relief Sought: ${(specialTerms || 'Standard balanced Indian co
       res.json({
         content: String(interaction.output_text || '').slice(0, 23500),
       });
+    } catch (error) {
+      const { status, message } = formatAiError(error);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // 4b. Legal Drafter — Inline AI Clause Rewrite
+  app.post('/api/legal/draft-rewrite', async (req: Request, res: Response) => {
+    if (!requireApiKey(res)) return;
+    try {
+      const { selectedText, instruction, templateType, jurisdiction } = req.body as {
+        selectedText?: string;
+        instruction?: string;
+        templateType?: string;
+        jurisdiction?: string;
+      };
+
+      const cleanSelected = (selectedText || '').trim();
+      const cleanInstruction = (instruction || '').trim();
+
+      if (cleanSelected.length < 4) {
+        res.status(400).json({ error: 'Please highlight a paragraph or clause to rewrite.' });
+        return;
+      }
+      if (cleanInstruction.length < 2) {
+        res.status(400).json({ error: 'Please specify how you want the selected text rewritten.' });
+        return;
+      }
+
+      const interaction = await callWithRetry(() =>
+        ai.interactions.create({
+          model: GEMINI_MODEL,
+          system_instruction: `You are a senior Indian legal draftsman revising a highlighted excerpt from a "${(templateType || 'Legal Document').slice(0, 120)}" governed by Indian law (${(jurisdiction || 'India').slice(0, 100)}).
+Return ONLY the revised clause/paragraph text in clean Markdown, ready to drop directly in place of the highlighted excerpt.
+Do NOT add conversational preamble, explanations, or surrounding markdown code fences. Preserve placeholders like [DATE] or [AMOUNT IN INR] unless instructed otherwise. Ensure compliance with Indian statutes (e.g., S.27 ICA, S.12(5) Arbitration & Conciliation Act, BNS/BNSS/BSA where relevant).`,
+          input: `REWRITE INSTRUCTION: ${cleanInstruction.slice(0, 500)}
+
+SELECTED EXCERPT:
+${cleanSelected.slice(0, 6000)}`,
+          generation_config: { thinking_level: 'low' },
+          store: false,
+        })
+      );
+
+      const rewritten = String(interaction.output_text || '')
+        .trim()
+        .replace(/^```(?:markdown|md)?\s*/i, '')
+        .replace(/\s*```$/, '')
+        .trim();
+
+      if (!rewritten) {
+        res.status(502).json({ error: 'No rewritten clause returned. Please try again.' });
+        return;
+      }
+
+      res.json({ rewritten: rewritten.slice(0, 12000) });
     } catch (error) {
       const { status, message } = formatAiError(error);
       res.status(status).json({ error: message });
