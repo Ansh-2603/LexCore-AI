@@ -1,9 +1,8 @@
 import 'dotenv/config';
-import express, { Request, Response } from 'express';
+import express, { type Request, type Response, type NextFunction } from 'express';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
-import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
 import mammoth from 'mammoth';
 
@@ -19,10 +18,42 @@ const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 const DOCX_MIME =
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-});
+const REQUIRED_FIREBASE_ENV_VARS = [
+  'VITE_FIREBASE_API_KEY',
+  'VITE_FIREBASE_AUTH_DOMAIN',
+  'VITE_FIREBASE_PROJECT_ID',
+  'VITE_FIREBASE_STORAGE_BUCKET',
+  'VITE_FIREBASE_MESSAGING_SENDER_ID',
+  'VITE_FIREBASE_APP_ID',
+] as const;
+
+let cachedAiClient: GoogleGenAI | null = null;
+
+function getAiClient(): GoogleGenAI {
+  if (!cachedAiClient) {
+    cachedAiClient = new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  }
+  return cachedAiClient;
+}
+
+function logStartupEnvWarnings(): void {
+  if (!process.env.GEMINI_API_KEY?.trim()) {
+    console.warn(
+      '[LexCore AI] Warning: GEMINI_API_KEY is not set. Server will start normally, and AI endpoints will return HTTP 503 until configured.'
+    );
+  }
+  const missingFirebase = REQUIRED_FIREBASE_ENV_VARS.filter(
+    (key) => !process.env[key]?.trim()
+  );
+  if (missingFirebase.length > 0) {
+    console.warn(
+      `[LexCore AI] Warning: Missing Firebase env vars (${missingFirebase.join(', ')}). Ensure they are set at build time or provided in client config.`
+    );
+  }
+}
 
 function requireApiKey(res: Response): boolean {
   if (!process.env.GEMINI_API_KEY) {
@@ -176,7 +207,7 @@ async function startServer() {
     next();
   });
   app.use(express.json({ limit: '18mb' }));
-  app.use((err: unknown, _req: Request, res: Response, next: express.NextFunction) => {
+  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
     const bodyErr = err as { type?: string; status?: number };
     if (bodyErr?.type === 'entity.too.large' || bodyErr?.status === 413) {
       res.status(413).json({
@@ -191,8 +222,12 @@ async function startServer() {
     next(err);
   });
 
+  app.get('/health', (_req: Request, res: Response) => {
+    res.status(200).json({ status: 'ok' });
+  });
+
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true });
+    res.status(200).json({ ok: true });
   });
 
   // 1. Legal AI Chat (Document-grounded, Citizen vs Advocate mode, optional Google Search grounding)
@@ -317,7 +352,7 @@ STRICT LEGAL CITATION & STRUCTURE RULES:
 6. End with a single quiet sentence reminding the user that this is informational legal research and not legal advice from a qualified Advocate.`;
 
       const interaction = await callWithRetry(() =>
-        ai.interactions.create({
+        getAiClient().interactions.create({
           model: GEMINI_MODEL,
           system_instruction: systemInstruction,
           input: `Conversation context:\n\n${cleanHistory}${docContextBlock}\n\nProvide a clear, accurate response to the user's latest message following the required structure.`,
@@ -495,7 +530,7 @@ Examine the entire document carefully (even if scanned or multi-column) and prod
 
       const interaction = await callWithRetry(
         () =>
-          ai.interactions.create({
+          getAiClient().interactions.create({
             model: GEMINI_MODEL,
             system_instruction:
               'You are a senior Indian corporate, litigation, and regulatory counsel conducting an authoritative document review. Read uploaded PDFs and scanned images natively without relying on guesses. Quote clauses faithfully, write plain-English risk explanations, flag missing standard Indian protections, and draft exact revised redline wording for every High-Risk clause. Never fabricate reporter citations.',
@@ -718,7 +753,7 @@ Examine the entire document carefully (even if scanned or multi-column) and prod
       }
 
       const interaction = await callWithRetry(() =>
-        ai.interactions.create({
+        getAiClient().interactions.create({
           model: GEMINI_MODEL,
           system_instruction:
             'You are an Indian constitutional and statutory scholar. Explain the specified provision clearly in structured markdown: (1) Core Principle & Legislative Intent, (2) Key Ingredients / Exceptions, (3) Notable Supreme Court Interpretation (do not fabricate citations — use verified landmark judgments only), and (4) Practical Application in India today. Keep it concise, accurate, and readable.',
@@ -759,7 +794,7 @@ Examine the entire document carefully (even if scanned or multi-column) and prod
           : 'Cover notable recent rulings from the Supreme Court of India and major High Courts (Delhi, Bombay, Karnataka, Madras, Calcutta, etc.).';
 
       const interaction = await callWithRetry(() =>
-        ai.interactions.create({
+        getAiClient().interactions.create({
           model: GEMINI_MODEL,
           system_instruction: `You are LexCore AI's Indian case law researcher. Use live Google Search results to pull recent, verifiable Indian Supreme Court and High Court judgments on the user's topic. ${courtScope}
 For each judgment you summarize, state clearly: Case Name, Court, Year/Date (only if verified in search results), Relevant Statutory Provision / Article, and a concise 2-3 sentence Holding / Takeaway. Never fabricate case numbers, judges, or reporter citations. Format in crisp, scannable Markdown.`,
@@ -828,7 +863,7 @@ For each judgment you summarize, state clearly: Case Name, Court, Year/Date (onl
       }
 
       const interaction = await callWithRetry(() =>
-        ai.interactions.create({
+        getAiClient().interactions.create({
           model: GEMINI_MODEL,
           system_instruction:
             'You are an Indian criminal law reform expert comparing the legacy IPC 1860, CrPC 1973, and Indian Evidence Act 1872 against the Bharatiya Nyaya Sanhita (BNS) 2023, Bharatiya Nagarik Suraksha Sanhita (BNSS) 2023, and Bharatiya Sakshya Adhiniyam (BSA) 2023 effective 1 July 2024. Return accurate, concise mappings. If a section was repealed/dropped or is uncertain, state that transparently.',
@@ -943,7 +978,7 @@ For each judgment you summarize, state clearly: Case Name, Court, Year/Date (onl
       }
 
       const interaction = await callWithRetry(() =>
-        ai.interactions.create({
+        getAiClient().interactions.create({
           model: GEMINI_MODEL,
           system_instruction: `You are a senior Indian legal draftsman preparing structured, clean, ready-to-review legal documents formatted for Indian practice (standard numbered clauses, Indian Rupee INR notation where applicable, and accurate Indian statutory references such as Indian Contract Act 1872, Arbitration and Conciliation Act 1996, Section 138 Negotiable Instruments Act 1881, RTI Act 2005, Registration Act 1908, Transfer of Property Act 1882, Maharashtra/State Rent Control or Leave & License conventions, Consumer Protection Act 2019, and DPDP Act 2023).
 Avoid unenforceable post-employment non-compete clauses barred by Section 27 of the Indian Contract Act, 1872, and avoid unilateral sole arbitrator appointment clauses barred by Section 12(5) of the Arbitration & Conciliation Act, 1996.
@@ -996,7 +1031,7 @@ Special Clauses / Relief Sought: ${(specialTerms || 'Standard balanced Indian co
       const safeJurisdiction = (typeof jurisdiction === 'string' ? jurisdiction : 'India').slice(0, 100);
 
       const interaction = await callWithRetry(() =>
-        ai.interactions.create({
+        getAiClient().interactions.create({
           model: GEMINI_MODEL,
           system_instruction: `You are a senior Indian legal draftsman revising a highlighted excerpt from a "${safeTemplateType}" governed by Indian law (${safeJurisdiction}).
 Return ONLY the revised clause/paragraph text in clean Markdown, ready to drop directly in place of the highlighted excerpt.
@@ -1029,28 +1064,50 @@ ${cleanSelected.slice(0, 6000)}`,
   });
 
   // Vite dev middleware vs static production build
-  const isProd = process.env.NODE_ENV === 'production';
-  if (!isProd) {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distPath = path.resolve(__dirname, 'dist');
+  const distPath = path.resolve(__dirname, 'dist');
+  const indexHtml = path.join(distPath, 'index.html');
+  const serveStaticDist = () => {
     app.use(express.static(distPath));
     app.get('*', (_req: Request, res: Response) => {
-      const indexHtml = path.join(distPath, 'index.html');
       if (fs.existsSync(indexHtml)) {
         res.sendFile(indexHtml);
       } else {
         res.status(404).send('Build output not found. Run npm run build first.');
       }
     });
+  };
+
+  logStartupEnvWarnings();
+
+  const isProd = process.env.NODE_ENV === 'production';
+  if (isProd) {
+    serveStaticDist();
+  } else {
+    try {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } catch (err) {
+      console.warn(
+        '[LexCore AI] Vite dev server unavailable; falling back to serving built dist/ files.',
+        err instanceof Error ? err.message : String(err)
+      );
+      serveStaticDist();
+    }
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`LexCore AI server running on http://localhost:${PORT}`);
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(
+      `LexCore AI server listening on http://0.0.0.0:${PORT} (mode: ${isProd ? 'production' : 'development'})`
+    );
+  });
+
+  server.on('error', (err) => {
+    console.error('[LexCore AI] HTTP server error:', err);
+    process.exit(1);
   });
 }
 
